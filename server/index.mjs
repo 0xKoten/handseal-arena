@@ -1,0 +1,416 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DIST_DIR = path.resolve(__dirname, '..', 'dist');
+const PORT = Number(process.env.PORT || 3001);
+const HOST = '0.0.0.0';
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
+  '.task': 'application/octet-stream',
+  '.glb': 'model/gltf-binary',
+  '.aac': 'audio/aac',
+};
+
+const SLOT_COLORS = ['#5b9bff', '#3fc07a', '#f59e0b', '#a855f7'];
+const MAX_PLAYERS = 4;
+
+/** @type {Map<string, any>} */
+const rooms = new Map();
+/** @type {Map<string, { id: string, send: (obj: any) => void, room: any }>} */
+const clients = new Map();
+let nextClientId = 1;
+
+function randomRoomCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 4; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return rooms.has(code) ? randomRoomCode() : code;
+}
+
+function serializeRoom(room) {
+  return {
+    code: room.code,
+    hostId: room.hostId,
+    bossIndex: room.bossIndex,
+    phase: room.phase,
+    hpScale: room.hpScale,
+    players: Array.from(room.players.values()).map((p) => ({
+      id: p.id,
+      name: p.name,
+      slot: p.slot,
+      color: p.color,
+      isHost: p.id === room.hostId,
+      hp: p.hp,
+      maxHp: p.maxHp,
+      shield: p.shield,
+      guarding: p.guarding,
+      sealQueue: p.sealQueue,
+      activeSeal: p.activeSeal,
+      totalDamage: p.totalDamage,
+    })),
+  };
+}
+
+function broadcastRoom(room, payload, excludeId = null) {
+  for (const p of room.players.values()) {
+    if (excludeId && p.id === excludeId) continue;
+    p.client.send(payload);
+  }
+}
+
+function findFreeSlot(room) {
+  const used = new Set(Array.from(room.players.values()).map((p) => p.slot));
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    if (!used.has(i)) return i;
+  }
+  return -1;
+}
+
+function leaveClientRoom(client) {
+  if (!client || !client.room) return;
+  const room = client.room;
+  client.room = null;
+  room.players.delete(client.id);
+
+  if (room.players.size === 0) {
+    rooms.delete(room.code);
+    return;
+  }
+
+  if (room.hostId === client.id) {
+    const nextHost = room.players.values().next().value;
+    if (nextHost) room.hostId = nextHost.id;
+  }
+
+  broadcastRoom(room, { type: 'room_update', room: serializeRoom(room) });
+}
+
+function handleClientMessage(client, msg) {
+  if (!client || !msg || typeof msg !== 'object') return;
+  const clientId = client.id;
+
+  if (msg.type === 'create_room') {
+    leaveClientRoom(client);
+    const code = randomRoomCode();
+    const name = String(msg.name || '房主法師').trim().slice(0, 14) || '房主法師';
+    const room = {
+      code,
+      hostId: clientId,
+      bossIndex: Number(msg.bossIndex || 0),
+      phase: 'ready',
+      hpScale: 1.0,
+      players: new Map(),
+    };
+    room.players.set(clientId, {
+      id: clientId,
+      name,
+      slot: 0,
+      color: SLOT_COLORS[0],
+      client,
+      hp: 220,
+      maxHp: 220,
+      shield: 25,
+      guarding: false,
+      sealQueue: [],
+      activeSeal: null,
+      totalDamage: 0,
+    });
+    rooms.set(code, room);
+    client.room = room;
+    client.send({ type: 'room_joined', clientId, room: serializeRoom(room) });
+    return;
+  }
+
+  if (msg.type === 'join_room') {
+    const code = String(msg.code || '').trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) {
+      client.send({ type: 'error', message: `找不到房間「${code}」，請確認房號是否正確。` });
+      return;
+    }
+    if (room.players.size >= MAX_PLAYERS) {
+      client.send({ type: 'error', message: `房間「${code}」已滿（上限 ${MAX_PLAYERS} 人）。` });
+      return;
+    }
+    leaveClientRoom(client);
+    const slot = findFreeSlot(room);
+    const name = String(msg.name || `隊友 #${slot + 1}`).trim().slice(0, 14) || `隊友 #${slot + 1}`;
+    room.players.set(clientId, {
+      id: clientId,
+      name,
+      slot,
+      color: SLOT_COLORS[slot % SLOT_COLORS.length],
+      client,
+      hp: 220,
+      maxHp: 220,
+      shield: 25,
+      guarding: false,
+      sealQueue: [],
+      activeSeal: null,
+      totalDamage: 0,
+    });
+    room.hpScale = Number((1 + (room.players.size - 1) * 0.6).toFixed(1));
+    client.room = room;
+
+    client.send({ type: 'room_joined', clientId, room: serializeRoom(room) });
+    broadcastRoom(room, { type: 'room_update', room: serializeRoom(room) });
+    return;
+  }
+
+  if (msg.type === 'leave_room') {
+    leaveClientRoom(client);
+    client.send({ type: 'room_left' });
+    return;
+  }
+
+  const room = client.room;
+  if (!room) return;
+  const player = room.players.get(clientId);
+  if (!player) return;
+
+  if (msg.type === 'player_state') {
+    if (typeof msg.hp === 'number') player.hp = msg.hp;
+    if (typeof msg.maxHp === 'number') player.maxHp = msg.maxHp;
+    if (typeof msg.shield === 'number') player.shield = msg.shield;
+    if (typeof msg.guarding === 'boolean') player.guarding = msg.guarding;
+    if (Array.isArray(msg.sealQueue)) player.sealQueue = msg.sealQueue.slice(0, 3);
+    if (msg.activeSeal !== undefined) player.activeSeal = msg.activeSeal;
+    if (typeof msg.totalDamage === 'number') player.totalDamage = msg.totalDamage;
+    broadcastRoom(room, { type: 'room_update', room: serializeRoom(room) });
+    return;
+  }
+
+  if (msg.type === 'host_sync' && room.hostId === clientId) {
+    if (typeof msg.bossIndex === 'number') room.bossIndex = msg.bossIndex;
+    if (typeof msg.phase === 'string') room.phase = msg.phase;
+    if (typeof msg.hpScale === 'number') room.hpScale = msg.hpScale;
+    broadcastRoom(
+      room,
+      { type: 'boss_sync', bossState: msg.bossState, hpScale: room.hpScale },
+      clientId
+    );
+    return;
+  }
+
+  if (msg.type === 'host_command' && room.hostId === clientId) {
+    if (typeof msg.bossIndex === 'number') room.bossIndex = msg.bossIndex;
+    if (typeof msg.hpScale === 'number') room.hpScale = msg.hpScale;
+    broadcastRoom(room, {
+      type: 'host_command',
+      command: msg.command,
+      bossIndex: msg.bossIndex,
+      hpScale: room.hpScale,
+      damage: msg.damage,
+      intentName: msg.intentName,
+      heavy: msg.heavy,
+    });
+    return;
+  }
+
+  if (msg.type === 'coop_spell') {
+    if (typeof msg.damage === 'number' && msg.damage > 0) {
+      player.totalDamage += msg.damage;
+    }
+    broadcastRoom(
+      room,
+      {
+        type: 'coop_spell',
+        fromId: clientId,
+        fromName: player.name,
+        fromSlot: player.slot,
+        fromColor: player.color,
+        spellName: msg.spellName,
+        element: msg.element,
+        color: msg.color,
+        damage: Number(msg.damage || 0),
+        armorBreak: Number(msg.armorBreak || 0),
+        isCrit: Boolean(msg.isCrit),
+        isUltimate: Boolean(msg.isUltimate),
+        voiceMult: Number(msg.voiceMult || 1),
+        healAll: Number(msg.healAll || 0),
+        shieldAll: Number(msg.shieldAll || 0),
+      },
+      clientId
+    );
+    broadcastRoom(room, { type: 'room_update', room: serializeRoom(room) });
+    return;
+  }
+
+  if (msg.type === 'coop_seal_break') {
+    broadcastRoom(
+      room,
+      {
+        type: 'coop_seal_break',
+        fromId: clientId,
+        fromName: player.name,
+        seal: msg.seal,
+      },
+      clientId
+    );
+  }
+}
+
+const server = http.createServer((req, res) => {
+  const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  const pathname = decodeURIComponent(urlObj.pathname);
+
+  if (pathname === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, rooms: rooms.size, clients: clients.size }));
+    return;
+  }
+
+  if (pathname === '/api/rooms') {
+    const list = Array.from(rooms.values()).map((r) => {
+      const host = r.players.get(r.hostId);
+      return {
+        code: r.code,
+        hostName: host?.name || 'Host',
+        playerCount: r.players.size,
+        maxPlayers: MAX_PLAYERS,
+        bossIndex: r.bossIndex,
+        phase: r.phase,
+      };
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ rooms: list }));
+    return;
+  }
+
+  // ---- HTTP Server-Sent Events (SSE) Transport (100% proxy/iframe/webview compatible!) ----
+  if (pathname === '/api/stream' && req.method === 'GET') {
+    const clientId = `p_${nextClientId++}`;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    const client = {
+      id: clientId,
+      room: null,
+      send: (obj) => {
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify(obj)}\n\n`);
+        }
+      },
+    };
+    clients.set(clientId, client);
+    client.send({ type: 'welcome', clientId });
+
+    const keepAlive = setInterval(() => {
+      if (!res.writableEnded) res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      leaveClientRoom(client);
+      clients.delete(clientId);
+    });
+    return;
+  }
+
+  if (pathname === '/api/msg' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 65536) req.destroy();
+    });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        const client = clients.get(String(parsed.clientId || ''));
+        if (!client) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unknown client session' }));
+          return;
+        }
+        handleClientMessage(client, parsed.payload);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // ---- Static file serving from dist/ ----
+  let filePath = path.join(DIST_DIR, pathname === '/' ? 'index.html' : pathname);
+  if (!filePath.startsWith(DIST_DIR)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
+
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    filePath = path.join(DIST_DIR, 'index.html');
+  }
+
+  if (!fs.existsSync(filePath)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Build dist/ not found. Run npm run build first.');
+    return;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+  });
+  fs.createReadStream(filePath).pipe(res);
+});
+
+// ---- Native WebSocket Transport (/ws) ----
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+wss.on('connection', (ws) => {
+  const clientId = `p_${nextClientId++}`;
+  const client = {
+    id: clientId,
+    room: null,
+    send: (obj) => {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify(obj));
+      }
+    },
+  };
+  clients.set(clientId, client);
+  client.send({ type: 'welcome', clientId });
+
+  ws.on('message', (raw) => {
+    try {
+      handleClientMessage(client, JSON.parse(String(raw)));
+    } catch {
+      // ignore malformed frames
+    }
+  });
+
+  ws.on('close', () => {
+    leaveClientRoom(client);
+    clients.delete(clientId);
+  });
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`[HandSeal Arena] Server listening on http://${HOST}:${PORT} (WS /ws + SSE /api/stream)`);
+});

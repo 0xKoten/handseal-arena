@@ -1,0 +1,1144 @@
+import { BOSSES, REQUIRED_SEALS_TO_CAST, SEALS, SPELL_RECIPES, resolveSpell } from '../data/grimoire';
+import { spellSynth } from '../audio/spellSynth';
+import type {
+  AimState,
+  ArenaParticle,
+  BattleSnapshot,
+  BossIntent,
+  CombatLogEntry,
+  CoopSpellEvent,
+  FloatingNumber,
+  PitchZone,
+  SealId,
+  SpellProjectile,
+  SpellRecipe,
+  SyncedBossState,
+} from '../types/game';
+
+export interface ArenaVisualState {
+  time: number;
+  shake: number;
+  bossFlash: number;
+  playerFlash: number;
+  parryFlash: number;
+  ultBeam: number;
+  lastCastAt: number;
+  lastCastSeal: SealId | null;
+  bossIntroSec: number;
+  bossIntroDuration: number;
+  bossIntroTriggerId: number;
+  bossAttackAnimSec: number;
+  bossAttackAnimDuration: number;
+  bossAttackHeavy: boolean;
+  bossAttackName: string;
+  bossAttackTriggerId: number;
+  projectiles: SpellProjectile[];
+  particles: ArenaParticle[];
+  floats: FloatingNumber[];
+}
+
+export interface BattleEngineHooks {
+  onLocalSpellCast?: (payload: {
+    spellName: string;
+    element: SealId | 'arcane';
+    color: string;
+    damage: number;
+    armorBreak: number;
+    isCrit: boolean;
+    isUltimate: boolean;
+    voiceMult: number;
+    healAll: number;
+    shieldAll: number;
+  }) => void;
+  onLocalSealQueued?: (seal: SealId) => void;
+  onHostBossAttack?: (damage: number, intentName: string, heavy: boolean) => void;
+}
+
+export class BattleEngine {
+  private state: BattleSnapshot;
+  private visual: ArenaVisualState;
+  private nextId = 1;
+  private intentCounter = 0;
+  private guardStartedAt = -10;
+  private onChange: (snap: BattleSnapshot) => void;
+  private listeners = new Set<(snap: BattleSnapshot) => void>();
+  private lastEmitMs = 0;
+  private remoteControlled = false;
+  private hooks: BattleEngineHooks = {};
+
+  constructor(onChange: (snap: BattleSnapshot) => void) {
+    this.onChange = onChange;
+    spellSynth.preloadAwardAudio();
+    this.visual = {
+      time: 0,
+      shake: 0,
+      bossFlash: 0,
+      playerFlash: 0,
+      parryFlash: 0,
+      ultBeam: 0,
+      lastCastAt: -10,
+      lastCastSeal: null,
+      bossIntroSec: 0,
+      bossIntroDuration: 3.82,
+      bossIntroTriggerId: 0,
+      bossAttackAnimSec: 0,
+      bossAttackAnimDuration: 1.35,
+      bossAttackHeavy: false,
+      bossAttackName: '',
+      bossAttackTriggerId: 0,
+      projectiles: [],
+      particles: [],
+      floats: [],
+    };
+    this.state = this.createInitialState(0, 'ready', 1.0);
+  }
+
+  setHooks(hooks: BattleEngineHooks) {
+    this.hooks = hooks;
+  }
+
+  setRemoteControlled(remote: boolean) {
+    this.remoteControlled = remote;
+  }
+
+  private createInitialState(
+    bossIndex: number,
+    phase: BattleSnapshot['phase'],
+    hpScale = 1.0
+  ): BattleSnapshot {
+    const boss = BOSSES[bossIndex] || BOSSES[0];
+    const scaledHp = Math.round(boss.maxHp * hpScale);
+    this.intentCounter = 0;
+    return {
+      phase,
+      bossIndex,
+      bossHp: scaledHp,
+      bossMaxHp: scaledHp,
+      bossShield: Math.round((boss.startingShield || 0) * hpScale),
+      bossWeakness: boss.weakness,
+      bossStaggerSec: 0,
+      bossEnraged: false,
+      bossIntroTriggerId: this.visual.bossIntroTriggerId,
+      hpScale,
+      intent: this.rollNextIntent(bossIndex, 0),
+      playerHp: 200,
+      playerMaxHp: 200,
+      playerShield: 0,
+      playerMana: 90,
+      playerMaxMana: 100,
+      playerReflect: false,
+      guarding: false,
+      ultGauge: 25,
+      sealQueue: [],
+      combo: 0,
+      maxCombo: 0,
+      score: 0,
+      totalDamage: 0,
+      perfectParries: 0,
+      voiceOverdrives: 0,
+      spellsCast: 0,
+      elapsedSec: 0,
+      lastSpellName: null,
+      lastVoiceMult: 1.0,
+      combatLog: [
+        {
+          id: this.nextId++,
+          timeStr: '00:00',
+          tag: 'SYSTEM',
+          text: `${boss.chapterZh} — ${boss.nameZh}（HP ${scaledHp.toLocaleString()}）降臨！弱點：${SEALS[boss.weakness].nameZh}。`,
+          highlight: 'hue',
+        },
+      ],
+    };
+  }
+
+  private formatClock(sec: number): string {
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  private addLog(
+    tag: CombatLogEntry['tag'],
+    text: string,
+    highlight: CombatLogEntry['highlight'] = 'neutral'
+  ) {
+    const entry: CombatLogEntry = {
+      id: this.nextId++,
+      timeStr: this.formatClock(this.state.elapsedSec),
+      tag,
+      text,
+      highlight,
+    };
+    this.state.combatLog = [entry, ...this.state.combatLog].slice(0, 20);
+  }
+
+  private spawnFloat(x: number, y: number, text: string, color: string, scale = 1, subtext?: string) {
+    this.visual.floats.push({
+      id: this.nextId++,
+      x,
+      y,
+      text,
+      subtext,
+      color,
+      age: 0,
+      maxAge: 1.08,
+      scale,
+    });
+  }
+
+  private spawnBurst(x: number, y: number, color: string, count = 18, speed = 0.24) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+      const spd = speed * (0.45 + Math.random() * 0.85);
+      this.visual.particles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 2.2 + Math.random() * 4,
+        color,
+        alpha: 1,
+        age: 0,
+        maxAge: 0.42 + Math.random() * 0.35,
+      });
+    }
+  }
+
+  private rollNextIntent(bossIndex: number, step: number): BossIntent {
+    const id = `intent_${bossIndex}_${step}_${this.nextId++}`;
+    const rageMult = this.state?.bossEnraged ? 1.25 : 1.0;
+
+    if (bossIndex === 0) {
+      const mod = step % 4;
+      if (mod === 0) {
+        return {
+          id,
+          kind: 'attack',
+          nameZh: '無記名黑箱審判',
+          damage: Math.round(44 * rageMult),
+          durationSec: 3.9,
+          remainingSec: 3.9,
+          counterHint: '攻擊前 1.35 秒內握拳【盾印】觸發完美反彈！',
+        };
+      }
+      if (mod === 1) {
+        return {
+          id,
+          kind: 'heavy',
+          nameZh: '三個月已讀不回（重擊）',
+          damage: Math.round(78 * rageMult),
+          durationSec: 4.3,
+          remainingSec: 4.3,
+          counterHint: '高傷重擊！看準最後 1.35 秒握拳【盾】完美反彈！',
+        };
+      }
+      if (mod === 2) {
+        return {
+          id,
+          kind: 'seal_break',
+          nameZh: '評選規章破印試煉',
+          damage: Math.round(68 * rageMult),
+          durationSec: 5.8,
+          remainingSec: 5.8,
+          counterHint: '依序結出上方 3 印打斷！失敗將讓 BOSS 回盾回血！',
+          requiredSeals: ['water', 'water', 'thunder'],
+          brokenIndices: [],
+        };
+      }
+      return {
+        id,
+        kind: 'barrier',
+        nameZh: '合乎規定・官腔護壁',
+        damage: Math.round(38 * rageMult),
+        durationSec: 4.0,
+        remainingSec: 4.0,
+        counterHint: '張開護盾！用【火+雷 超載】或低音聲浪擊碎！',
+      };
+    }
+
+    if (bossIndex === 1) {
+      const mod = step % 4;
+      if (mod === 0) {
+        return {
+          id,
+          kind: 'seal_break',
+          nameZh: '行政疏失破印矩陣',
+          damage: Math.round(82 * rageMult),
+          durationSec: 5.6,
+          remainingSec: 5.6,
+          counterHint: '限時依序結出 3 印打斷，否則觸發全場暴走回盾！',
+          requiredSeals: ['fire', 'water', 'earth'],
+          brokenIndices: [],
+        };
+      }
+      if (mod === 1) {
+        return {
+          id,
+          kind: 'heavy',
+          nameZh: '名單蒸發天雷（重擊）',
+          damage: Math.round(92 * rageMult),
+          durationSec: 4.1,
+          remainingSec: 4.1,
+          counterHint: '致命雷擊！最後 1.35 秒握拳【盾印】反彈！',
+        };
+      }
+      if (mod === 2) {
+        return {
+          id,
+          kind: 'barrier',
+          nameZh: '事後補寄公文護壁',
+          damage: Math.round(48 * rageMult),
+          durationSec: 3.8,
+          remainingSec: 3.8,
+          counterHint: '以【火+雷 超載】快速擊穿厚重護盾！',
+        };
+      }
+      return {
+        id,
+        kind: 'attack',
+        nameZh: '禮堂失控電弧',
+        damage: Math.round(54 * rageMult),
+        durationSec: 3.5,
+        remainingSec: 3.5,
+        counterHint: '快節奏突襲！保持護盾並抓準完美格擋！',
+      };
+    }
+
+    const mod = step % 4;
+    if (mod === 0) {
+      return {
+        id,
+        kind: 'barrier',
+        nameZh: '無記名迴避・相位重構',
+        damage: Math.round(56 * rageMult),
+        durationSec: 3.9,
+        remainingSec: 3.9,
+        counterHint: '首領動態切換弱點並張開重盾，立刻調整三印屬性！',
+      };
+    }
+    if (mod === 1) {
+      const pool: SealId[] = ['fire', 'water', 'thunder', 'earth'];
+      const req: SealId[] = [
+        pool[step % pool.length],
+        pool[(step + 1) % pool.length],
+        pool[(step + 2) % pool.length],
+        pool[(step + 3) % pool.length],
+      ];
+      return {
+        id,
+        kind: 'seal_break',
+        nameZh: '真相公開・四印審判',
+        damage: Math.round(98 * rageMult),
+        durationSec: 6.4,
+        remainingSec: 6.4,
+        counterHint: '終極 4 印破印試煉！依序比出四印才可令其破防！',
+        requiredSeals: req,
+        brokenIndices: [],
+      };
+    }
+    if (mod === 2) {
+      return {
+        id,
+        kind: 'heavy',
+        nameZh: '校方欺我太甚（超重擊）',
+        damage: Math.round(112 * rageMult),
+        durationSec: 4.0,
+        remainingSec: 4.0,
+        counterHint: '滅團級重擊！務必在最後 1.35 秒握拳或聖泉鏡盾反彈！',
+      };
+    }
+    return {
+      id,
+      kind: 'attack',
+      nameZh: '熱心服務獎・一刀兩斷',
+      damage: Math.round(64 * rageMult),
+      durationSec: 3.3,
+      remainingSec: 3.3,
+      counterHint: '極速撕裂連擊！格擋並迅速回擊！',
+    };
+  }
+
+  getSnapshot(): BattleSnapshot {
+    return {
+      ...this.state,
+      bossIntroTriggerId: this.visual.bossIntroTriggerId,
+      sealQueue: [...this.state.sealQueue],
+      intent: {
+        ...this.state.intent,
+        requiredSeals: this.state.intent.requiredSeals ? [...this.state.intent.requiredSeals] : undefined,
+        brokenIndices: this.state.intent.brokenIndices ? [...this.state.intent.brokenIndices] : undefined,
+      },
+      combatLog: [...this.state.combatLog],
+    };
+  }
+
+  getSyncedBossState(): SyncedBossState {
+    return {
+      phase: this.state.phase,
+      bossIndex: this.state.bossIndex,
+      bossHp: this.state.bossHp,
+      bossMaxHp: this.state.bossMaxHp,
+      bossShield: this.state.bossShield,
+      bossWeakness: this.state.bossWeakness,
+      bossStaggerSec: this.state.bossStaggerSec,
+      intent: {
+        ...this.state.intent,
+        requiredSeals: this.state.intent.requiredSeals ? [...this.state.intent.requiredSeals] : undefined,
+        brokenIndices: this.state.intent.brokenIndices ? [...this.state.intent.brokenIndices] : undefined,
+      },
+      score: this.state.score,
+      combo: this.state.combo,
+    };
+  }
+
+  applyHostBossSync(bossState: SyncedBossState, hpScale: number) {
+    if (!this.remoteControlled) return;
+    const prevHp = this.state.bossHp;
+    const prevPhase = this.state.phase;
+    const prevBossIndex = this.state.bossIndex;
+    this.state.phase = bossState.phase;
+    this.state.bossIndex = bossState.bossIndex;
+    this.state.bossHp = bossState.bossHp;
+    this.state.bossMaxHp = bossState.bossMaxHp;
+    this.state.bossShield = bossState.bossShield;
+    this.state.bossWeakness = bossState.bossWeakness;
+    this.state.bossStaggerSec = bossState.bossStaggerSec;
+    this.state.intent = bossState.intent;
+    this.state.score = bossState.score;
+    this.state.combo = bossState.combo;
+    this.state.hpScale = hpScale;
+    if (
+      (prevPhase !== 'fighting' && bossState.phase === 'fighting') ||
+      (bossState.phase === 'fighting' && bossState.bossIndex !== prevBossIndex)
+    ) {
+      this.visual.bossIntroSec = this.visual.bossIntroDuration;
+      this.visual.bossIntroTriggerId += 1;
+      this.state.bossIntroTriggerId = this.visual.bossIntroTriggerId;
+      this.visual.bossAttackAnimSec = 0;
+      spellSynth.playAwardCelebration('intro');
+    }
+    if (bossState.bossHp < prevHp) {
+      this.visual.bossFlash = Math.max(this.visual.bossFlash, 0.55);
+    }
+    this.emit(false);
+  }
+
+  getVisualState(): ArenaVisualState {
+    return this.visual;
+  }
+
+  /** Subscribe to event-driven BattleSnapshot updates; delivers initial value once on connect. */
+  subscribe(listener: (snap: BattleSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    listener(this.getSnapshot());
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(force = false) {
+    const now = performance.now();
+    if (force || now - this.lastEmitMs >= 50) {
+      this.lastEmitMs = now;
+      const snap = this.getSnapshot();
+      this.onChange(snap);
+      for (const listener of this.listeners) {
+        listener(snap);
+      }
+    }
+  }
+
+  startBattle(bossIndex = 0, hpScale = this.state.hpScale || 1.0) {
+    const keepScore = bossIndex > 0 && this.state.phase === 'stage_clear' ? this.state.score : 0;
+    const keepMaxCombo = bossIndex > 0 && this.state.phase === 'stage_clear' ? this.state.maxCombo : 0;
+    const keepDamage = bossIndex > 0 && this.state.phase === 'stage_clear' ? this.state.totalDamage : 0;
+    const keepParries = bossIndex > 0 && this.state.phase === 'stage_clear' ? this.state.perfectParries : 0;
+    const keepOverdrives = bossIndex > 0 && this.state.phase === 'stage_clear' ? this.state.voiceOverdrives : 0;
+    const keepSpells = bossIndex > 0 && this.state.phase === 'stage_clear' ? this.state.spellsCast : 0;
+
+    this.state = this.createInitialState(bossIndex, 'fighting', hpScale);
+    if (bossIndex > 0 && keepScore > 0) {
+      this.state.score = keepScore;
+      this.state.maxCombo = keepMaxCombo;
+      this.state.totalDamage = keepDamage;
+      this.state.perfectParries = keepParries;
+      this.state.voiceOverdrives = keepOverdrives;
+      this.state.spellsCast = keepSpells;
+    }
+
+    this.visual.projectiles = [];
+    this.visual.particles = [];
+    this.visual.floats = [];
+    this.visual.shake = 0;
+    this.visual.ultBeam = 0;
+    this.visual.bossIntroSec = this.visual.bossIntroDuration;
+    this.visual.bossIntroTriggerId += 1;
+    this.state.bossIntroTriggerId = this.visual.bossIntroTriggerId;
+    this.visual.bossAttackAnimSec = 0;
+
+    spellSynth.playAwardCelebration('intro');
+    this.emit(true);
+  }
+
+  setHpScale(hpScale: number) {
+    const clamped = Math.max(0.5, Math.min(4.0, hpScale));
+    const ratio = this.state.bossMaxHp > 0 ? this.state.bossHp / this.state.bossMaxHp : 1;
+    const boss = BOSSES[this.state.bossIndex] || BOSSES[0];
+    this.state.hpScale = clamped;
+    this.state.bossMaxHp = Math.round(boss.maxHp * clamped);
+    this.state.bossHp = Math.max(1, Math.round(this.state.bossMaxHp * ratio));
+    this.emit(true);
+  }
+
+  nextStage() {
+    const next = this.state.bossIndex + 1;
+    if (next < BOSSES.length) {
+      this.startBattle(next, this.state.hpScale);
+    } else {
+      this.startBattle(0, this.state.hpScale);
+    }
+  }
+
+  setGuarding(active: boolean) {
+    if (this.state.guarding === active) return;
+    this.state.guarding = active;
+    if (active) {
+      this.guardStartedAt = this.visual.time;
+    }
+    this.emit(true);
+  }
+
+  clearQueue() {
+    if (this.state.sealQueue.length === 0) return;
+    this.state.sealQueue = [];
+    this.emit(true);
+  }
+
+  /** Apply a seal-break match from local player OR a remote co-op teammate */
+  private tryMatchSealBreak(seal: SealId, actorLabel?: string) {
+    if (
+      this.state.intent.kind !== 'seal_break' ||
+      !this.state.intent.requiredSeals ||
+      !this.state.intent.brokenIndices
+    ) {
+      return;
+    }
+    const nextOrbIdx = this.state.intent.brokenIndices.length;
+    if (
+      nextOrbIdx < this.state.intent.requiredSeals.length &&
+      this.state.intent.requiredSeals[nextOrbIdx] === seal
+    ) {
+      const def = SEALS[seal];
+      this.state.intent.brokenIndices.push(nextOrbIdx);
+      spellSynth.playParry();
+      this.spawnBurst(0.72, 0.25, def.color, 16, 0.22);
+      this.spawnFloat(
+        0.72,
+        0.24,
+        `破印 ${def.kanji}!`,
+        def.color,
+        1.15,
+        actorLabel ? `${actorLabel} 擊破` : undefined
+      );
+
+      if (!actorLabel) {
+        this.state.playerMana = Math.min(this.state.playerMaxMana, this.state.playerMana + 12);
+        this.state.ultGauge = Math.min(100, this.state.ultGauge + 10);
+      }
+
+      if (this.state.intent.brokenIndices.length >= this.state.intent.requiredSeals.length) {
+        this.state.bossStaggerSec = 4.8;
+        this.visual.bossAttackAnimSec = 0;
+        spellSynth.stopAwardCelebration();
+        this.state.bossShield = Math.max(0, this.state.bossShield - 120);
+        this.state.score += 350;
+        this.state.combo += 1;
+        this.state.maxCombo = Math.max(this.state.maxCombo, this.state.combo);
+        this.visual.shake = 0.65;
+        this.visual.bossFlash = 1;
+        this.spawnFloat(0.74, 0.34, '破防 STAGGER!', '#5b9bff', 1.4, '增傷 +50% · 4.8s');
+        this.addLog(
+          'BREAK',
+          `${actorLabel ? `${actorLabel} 協助` : ''}擊碎「${this.state.intent.nameZh}」！首領進入 4.8 秒破防狀態。`,
+          'positive'
+        );
+        spellSynth.speak('破防成功');
+        this.intentCounter++;
+        this.state.intent = this.rollNextIntent(this.state.bossIndex, this.intentCounter);
+      }
+      this.emit(true);
+    }
+  }
+
+  applyRemoteSealBreak(seal: SealId, fromName: string) {
+    if (this.remoteControlled || this.state.phase !== 'fighting') return;
+    this.tryMatchSealBreak(seal, fromName);
+  }
+
+  queueSeal(seal: SealId) {
+    if (this.state.phase === 'ready' && !this.remoteControlled) {
+      this.startBattle(this.state.bossIndex, this.state.hpScale);
+    }
+    if (this.state.phase !== 'fighting') return;
+
+    const def = SEALS[seal];
+    this.visual.lastCastSeal = seal;
+
+    if (!this.remoteControlled) {
+      this.tryMatchSealBreak(seal);
+    }
+    this.hooks.onLocalSealQueued?.(seal);
+
+    if (this.state.sealQueue.length < 3) {
+      this.state.sealQueue.push(seal);
+    } else {
+      this.state.sealQueue = [...this.state.sealQueue.slice(1), seal];
+    }
+
+    spellSynth.playSealChime(seal, this.state.sealQueue.length - 1);
+    this.spawnBurst(0.24, 0.52, def.color, 8, 0.14);
+    this.emit(true);
+  }
+
+  castQueuedSpell(
+    voiceMult = 1.0,
+    pitchZone: PitchZone = 'mid',
+    keyword: string | null = null,
+    aim?: AimState
+  ): boolean {
+    if (this.state.phase === 'ready' && !this.remoteControlled) {
+      this.startBattle(this.state.bossIndex, this.state.hpScale);
+    }
+    if (this.state.phase !== 'fighting') return false;
+    if (this.state.sealQueue.length < REQUIRED_SEALS_TO_CAST) {
+      const missing = REQUIRED_SEALS_TO_CAST - this.state.sealQueue.length;
+      this.spawnFloat(
+        0.24,
+        0.36,
+        `請先結完印 (${this.state.sealQueue.length}/${REQUIRED_SEALS_TO_CAST})`,
+        '#f5c451',
+        1.02,
+        `還差 ${missing} 印才可發射`
+      );
+      this.emit(true);
+      return false;
+    }
+
+    // If Ultimate gauge is 100% when casting completed 3 seals, unleash Ultimate Beam!
+    if (this.state.ultGauge >= 100) {
+      this.state.ultGauge = 0;
+      this.state.sealQueue = [];
+      this.visual.ultBeam = 1.0;
+      this.executeRecipe(SPELL_RECIPES[0], Math.max(1.45, voiceMult), pitchZone, keyword || '結印奧義', true, aim);
+      return true;
+    }
+
+    const recipe = resolveSpell(this.state.sealQueue);
+    if (!recipe) return false;
+
+    if (this.state.playerMana < recipe.manaCost) {
+      this.spawnFloat(0.24, 0.36, '魔力不足!', '#c4242a', 1.05, `需要 ${recipe.manaCost} MP`);
+      this.emit(true);
+      return false;
+    }
+
+    this.state.playerMana = Math.max(0, this.state.playerMana - recipe.manaCost);
+    this.state.sealQueue = [];
+    this.executeRecipe(recipe, voiceMult, pitchZone, keyword, false, aim);
+    return true;
+  }
+
+  castUltimate(voiceMult = 1.45): boolean {
+    if (this.state.phase !== 'fighting') return false;
+    if (this.state.sealQueue.length < REQUIRED_SEALS_TO_CAST) {
+      this.spawnFloat(
+        0.24,
+        0.36,
+        `請先結滿 ${REQUIRED_SEALS_TO_CAST} 印`,
+        '#f5c451',
+        1.02,
+        `目前 ${this.state.sealQueue.length}/${REQUIRED_SEALS_TO_CAST} 印`
+      );
+      this.emit(true);
+      return false;
+    }
+    if (this.state.ultGauge < 100) {
+      this.spawnFloat(0.24, 0.36, `奧義充能 ${Math.round(this.state.ultGauge)}%`, '#5b9bff', 1.0);
+      this.emit(true);
+      return false;
+    }
+    this.state.ultGauge = 0;
+    this.state.sealQueue = [];
+    this.visual.ultBeam = 1.0;
+    this.executeRecipe(SPELL_RECIPES[0], Math.max(1.45, voiceMult), 'high', '結印奧義', true);
+    return true;
+  }
+
+  private executeRecipe(
+    recipe: SpellRecipe,
+    rawVoiceMult: number,
+    pitchZone: PitchZone,
+    keyword: string | null,
+    isUltimateTrigger: boolean,
+    aim?: AimState
+  ) {
+    const boss = BOSSES[this.state.bossIndex] || BOSSES[0];
+    const voiceMult = Math.max(1.0, Math.min(1.75, rawVoiceMult));
+    const isOverdrive = voiceMult >= 1.32;
+    const isHighPitch = pitchZone === 'high';
+    const isLowPitch = pitchZone === 'low';
+
+    const aimQuality = isUltimateTrigger || recipe.kind === 'shield' ? 'body' : aim?.quality || 'body';
+    const isMiss = recipe.basePower > 0 && aimQuality === 'miss';
+    const isCoreLock = recipe.basePower > 0 && aimQuality === 'core';
+
+    const critChance = 0.14 + (isHighPitch ? 0.32 : 0) + (isOverdrive ? 0.15 : 0);
+    const isCrit = isUltimateTrigger || isCoreLock || Math.random() < critChance;
+
+    let dmg = isMiss ? 0 : recipe.basePower * voiceMult;
+    const tags: string[] = [];
+
+    if (isCoreLock) {
+      dmg *= 1.35;
+      tags.push('◎ 核心鎖定 +35%');
+    }
+    if (isOverdrive) {
+      this.state.voiceOverdrives += 1;
+      tags.push(`聲浪過載 ${voiceMult.toFixed(2)}x`);
+    }
+    if (keyword) {
+      dmg *= 1.12;
+      tags.push(`詠唱「${keyword}」`);
+    }
+    if (recipe.basePower > 0 && !isMiss) {
+      if (recipe.element === this.state.bossWeakness || recipe.element === 'arcane') {
+        dmg *= 1.42;
+        tags.push('弱點 WEAK');
+      } else if (boss.resistance && recipe.element === boss.resistance) {
+        dmg *= 0.72;
+        tags.push('抗性 RESIST');
+      }
+      if (this.state.bossStaggerSec > 0) {
+        dmg *= 1.5;
+        tags.push('破防 +50%');
+      }
+      if (isCrit && !isCoreLock) {
+        dmg *= 1.3;
+        tags.push(isHighPitch ? '高音暴擊 CRIT' : '暴擊 CRIT');
+      }
+    }
+
+    const finalDmg = Math.round(dmg);
+    const armorBreakBonus = Math.round((recipe.armorBreak || 25) * (isLowPitch ? 1.4 : 1.0) * voiceMult);
+
+    let shieldGain = 0;
+    let healGain = 0;
+    if (recipe.shieldGain > 0) {
+      shieldGain = Math.round(recipe.shieldGain * (0.85 + voiceMult * 0.2));
+      this.state.playerShield = Math.min(180, this.state.playerShield + shieldGain);
+      this.spawnFloat(0.24, 0.34, `+${shieldGain} 盾`, '#1d5fbf', 1.05);
+    }
+    if (recipe.healAmount > 0) {
+      healGain = Math.round(recipe.healAmount * (0.85 + voiceMult * 0.2));
+      this.state.playerHp = Math.min(this.state.playerMaxHp, this.state.playerHp + healGain);
+      this.spawnFloat(0.24, 0.28, `+${healGain} HP`, '#2e7d32', 1.15);
+    }
+    if (recipe.reflectNext) {
+      this.state.playerReflect = true;
+    }
+
+    this.visual.lastCastAt = this.visual.time;
+
+    if (isMiss) {
+      // Refund 50% mana on miss and fly projectile toward aimed 3D point!
+      this.state.playerMana = Math.min(this.state.playerMaxMana, this.state.playerMana + Math.round(recipe.manaCost * 0.5));
+      this.visual.projectiles.push({
+        id: this.nextId++,
+        kind: recipe.kind,
+        element: recipe.element,
+        color: recipe.color,
+        progress: 0,
+        powerScale: voiceMult,
+        isCrit: false,
+        targetX: aim?.worldX,
+        targetY: aim?.worldY,
+        targetZ: aim?.worldZ,
+      });
+      this.spawnFloat(0.58, 0.36, 'MISS!', '#94a3b8', 1.15, '準星偏離首領');
+      this.addLog('SPELL', `${recipe.nameZh} 偏離目標！請將準星對準首領。`, 'neutral');
+    } else if (finalDmg > 0) {
+      if (!this.remoteControlled) {
+        this.applyDamageToBoss(finalDmg, armorBreakBonus, recipe.nameZh);
+      } else {
+        this.state.totalDamage += finalDmg;
+      }
+
+      this.visual.projectiles.push({
+        id: this.nextId++,
+        kind: recipe.kind,
+        element: recipe.element,
+        color: recipe.color,
+        progress: 0,
+        powerScale: voiceMult,
+        isCrit,
+        targetX: aim?.worldX,
+        targetY: aim?.worldY,
+        targetZ: aim?.worldZ,
+      });
+
+      this.visual.bossFlash = 0.85;
+      this.visual.shake = Math.min(1, 0.22 + (isCrit ? 0.25 : 0) + (recipe.kind === 'ultimate' ? 0.45 : 0));
+      this.spawnFloat(
+        0.74 + (Math.random() - 0.5) * 0.08,
+        0.38,
+        `-${finalDmg}`,
+        isCoreLock ? '#ffd166' : isCrit ? '#f59e0b' : recipe.color,
+        isCoreLock ? 1.48 : isCrit ? 1.35 : 1.12,
+        tags.slice(0, 2).join(' · ')
+      );
+    }
+
+    if (!isUltimateTrigger) {
+      const ultGain = 10 + recipe.seals.length * 5 + (isOverdrive ? 6 : 0);
+      this.state.ultGauge = Math.min(100, this.state.ultGauge + ultGain);
+    }
+
+    this.state.spellsCast += 1;
+    this.state.lastSpellName = recipe.nameZh;
+    this.state.lastVoiceMult = voiceMult;
+
+    spellSynth.playSpellCast(recipe, voiceMult, isCrit);
+    if (isUltimateTrigger) {
+      spellSynth.speak('禁術，天元破！');
+    }
+
+    this.addLog(
+      isOverdrive ? 'VOICE' : 'SPELL',
+      `${recipe.nameZh}${finalDmg > 0 ? ` 造成 ${finalDmg} 傷害` : ''}${tags.length ? `（${tags.join('、')}）` : ''}`,
+      isCrit || isOverdrive ? 'hue' : 'neutral'
+    );
+
+    // Notify multiplayer room of our cast (Sanctuary / Spirit spells also share 45% heal/shield to squad!)
+    this.hooks.onLocalSpellCast?.({
+      spellName: recipe.nameZh,
+      element: recipe.element,
+      color: recipe.color,
+      damage: finalDmg,
+      armorBreak: armorBreakBonus,
+      isCrit,
+      isUltimate: isUltimateTrigger,
+      voiceMult,
+      healAll: healGain > 0 ? Math.round(healGain * 0.45) : 0,
+      shieldAll: shieldGain > 0 && recipe.kind === 'shield' ? Math.round(shieldGain * 0.4) : 0,
+    });
+
+    this.emit(true);
+  }
+
+  private applyDamageToBoss(finalDmg: number, armorBreakBonus: number, spellName: string, isTeammate = false) {
+    let remaining = finalDmg;
+    if (this.state.bossShield > 0) {
+      const shieldDmg = Math.round(remaining + armorBreakBonus);
+      const absorbed = Math.min(this.state.bossShield, shieldDmg);
+      this.state.bossShield -= absorbed;
+      // Active Boss Shield now blocks 75% of raw damage until shattered!
+      remaining = Math.max(0, Math.round(finalDmg * 0.25));
+      if (this.state.bossShield === 0) {
+        this.state.bossStaggerSec = Math.max(this.state.bossStaggerSec, 3.2);
+        this.spawnFloat(0.74, 0.28, '護盾擊碎!', '#5b9bff', 1.35);
+        this.addLog('BREAK', `${spellName} 擊碎首領護盾！`, 'positive');
+      }
+    }
+
+    this.state.bossHp = Math.max(0, this.state.bossHp - remaining);
+    if (!isTeammate) {
+      this.state.totalDamage += remaining;
+    }
+    this.state.combo += 1;
+    this.state.maxCombo = Math.max(this.state.maxCombo, this.state.combo);
+    this.state.score += Math.round(remaining * (1 + Math.min(1, this.state.combo * 0.05)));
+
+    // Trigger ENRAGED Phase 2 once Boss drops below 50% HP!
+    if (!this.state.bossEnraged && this.state.bossHp > 0 && this.state.bossHp <= this.state.bossMaxHp * 0.5) {
+      const boss = BOSSES[this.state.bossIndex] || BOSSES[0];
+      this.state.bossEnraged = true;
+      const rageShield = Math.round((150 + this.state.bossIndex * 60) * this.state.hpScale);
+      this.state.bossShield += rageShield;
+      this.visual.shake = 0.78;
+      this.spawnFloat(0.74, 0.26, '🔥 怒氣狂暴 ENRAGED!', '#ec5f74', 1.42, `攻速 +32% · +${rageShield} 護盾`);
+      this.addLog('BOSS', `${boss.nameZh} 進入狂暴階段！${boss.enrageQuoteZh}`, 'negative');
+    }
+
+    if (this.state.bossHp <= 0) {
+      this.handleBossDefeated();
+    }
+  }
+
+  /** Apply a remote co-op teammate's 3D spell projectile + Boss damage (Host authoritative) */
+  applyRemoteTeammateSpell(ev: CoopSpellEvent) {
+    if (this.state.phase !== 'fighting') return;
+
+    if (ev.damage > 0) {
+      this.visual.projectiles.push({
+        id: this.nextId++,
+        kind: ev.isUltimate ? 'ultimate' : 'attack',
+        element: ev.element,
+        color: ev.color,
+        progress: 0,
+        powerScale: ev.voiceMult,
+        isCrit: ev.isCrit,
+        fromSlot: ev.fromSlot,
+      });
+      this.visual.bossFlash = Math.max(this.visual.bossFlash, 0.72);
+      if (ev.isUltimate) {
+        this.visual.shake = Math.max(this.visual.shake, 0.5);
+      }
+
+      if (!this.remoteControlled) {
+        this.applyDamageToBoss(ev.damage, ev.armorBreak, `${ev.fromName} 的 ${ev.spellName}`, true);
+      }
+
+      this.spawnFloat(
+        0.74 + (Math.random() - 0.5) * 0.14,
+        0.36,
+        `-${ev.damage}`,
+        ev.color,
+        ev.isCrit ? 1.25 : 1.0,
+        `${ev.fromName} · ${ev.spellName}`
+      );
+      this.addLog('COOP', `[${ev.fromName}] 施放 ${ev.spellName} 造成 ${ev.damage} 傷害！`, 'hue');
+    }
+
+    if (ev.healAll && ev.healAll > 0) {
+      this.state.playerHp = Math.min(this.state.playerMaxHp, this.state.playerHp + ev.healAll);
+      this.spawnFloat(0.24, 0.28, `+${ev.healAll} HP`, '#3fc07a', 1.05, `${ev.fromName} 隊伍治癒`);
+    }
+    if (ev.shieldAll && ev.shieldAll > 0) {
+      this.state.playerShield = Math.min(180, this.state.playerShield + ev.shieldAll);
+      this.spawnFloat(0.24, 0.34, `+${ev.shieldAll} 盾`, '#5b9bff', 1.0, `${ev.fromName} 結界庇護`);
+    }
+
+    this.emit(true);
+  }
+
+  /** Receives Boss damage on local player (called by Host directly or via WS broadcast on Guest) */
+  receiveBossAttack(rawDamage: number, intentName: string, heavy: boolean) {
+    if (this.state.phase !== 'fighting' || rawDamage <= 0) return;
+    const boss = BOSSES[this.state.bossIndex] || BOSSES[0];
+
+    this.visual.bossAttackAnimSec = this.visual.bossAttackAnimDuration;
+    this.visual.bossAttackHeavy = heavy;
+    this.visual.bossAttackName = intentName;
+    this.visual.bossAttackTriggerId += 1;
+    spellSynth.playAwardCelebration('attack');
+
+    // Tighter tactical Perfect Parry window (1.35s before hit) so holding fist forever only blocks 50%!
+    const isRecentGuard = this.state.guarding && this.visual.time - this.guardStartedAt < 1.35;
+    const isPerfectParry = this.state.playerReflect || isRecentGuard;
+
+    this.visual.projectiles.push({
+      id: this.nextId++,
+      kind: heavy ? 'ultimate' : 'attack',
+      element: boss.weakness,
+      color: boss.color,
+      progress: 0,
+      powerScale: heavy ? 1.35 : 1.0,
+      isCrit: heavy,
+      fromBoss: true,
+    });
+
+    if (isPerfectParry) {
+      const reflectDmg = Math.round(rawDamage * (this.state.playerReflect ? 2.2 : 1.55));
+      this.state.playerReflect = false;
+      this.state.perfectParries += 1;
+      this.state.playerMana = Math.min(this.state.playerMaxMana, this.state.playerMana + 24);
+      this.state.ultGauge = Math.min(100, this.state.ultGauge + 22);
+      this.visual.parryFlash = 1.0;
+      this.visual.shake = 0.5;
+      spellSynth.playParry();
+      this.spawnFloat(0.26, 0.34, 'PERFECT PARRY!', '#3fc07a', 1.3, `反彈 ${reflectDmg} 傷害 · +24 MP`);
+      this.spawnFloat(0.74, 0.42, `-${reflectDmg}`, '#3fc07a', 1.2);
+      this.addLog('PARRY', `完美格擋「${intentName}」，反彈 ${reflectDmg} 傷害並回復魔力！`, 'positive');
+
+      if (!this.remoteControlled) {
+        this.applyDamageToBoss(reflectDmg, 30, '完美格擋反彈', false);
+      } else {
+        this.state.totalDamage += reflectDmg;
+        this.hooks.onLocalSpellCast?.({
+          spellName: '完美格擋反彈',
+          element: 'earth',
+          color: '#3fc07a',
+          damage: reflectDmg,
+          armorBreak: 30,
+          isCrit: true,
+          isUltimate: false,
+          voiceMult: 1.25,
+          healAll: 0,
+          shieldAll: 0,
+        });
+      }
+    } else {
+      let incoming = this.state.guarding ? Math.round(rawDamage * 0.45) : rawDamage;
+      const shielded = Math.min(this.state.playerShield, incoming);
+      this.state.playerShield -= shielded;
+      incoming -= shielded;
+
+      this.state.playerHp = Math.max(0, this.state.playerHp - incoming);
+      if (incoming > 0) {
+        this.state.combo = 0;
+        this.visual.playerFlash = 0.9;
+        this.visual.shake = heavy ? 0.72 : 0.38;
+      }
+      spellSynth.playBossAttack(heavy);
+      this.spawnFloat(
+        0.24,
+        0.36,
+        incoming > 0 ? `-${incoming} HP` : '護盾吸收!',
+        incoming > 0 ? '#c4242a' : '#1d5fbf',
+        1.2,
+        shielded > 0 ? `護盾抵擋 ${shielded}` : undefined
+      );
+      this.addLog(
+        'BOSS',
+        `${boss.nameZh} 施放「${intentName}」，造成 ${incoming} 傷害${shielded > 0 ? `（護盾吸收 ${shielded}）` : ''}。`,
+        incoming > 0 ? 'negative' : 'neutral'
+      );
+
+      if (this.state.playerHp <= 0 && !this.remoteControlled) {
+        this.state.phase = 'defeat';
+        this.addLog('SYSTEM', '魔力耗盡倒下……調整手勢與護盾節奏再戰！', 'negative');
+      } else if (this.state.playerHp <= 0 && this.remoteControlled) {
+        // In multiplayer raid, fallen guest revives with 40% HP after brief penalty so squad keeps playing!
+        this.state.playerHp = Math.round(this.state.playerMaxHp * 0.4);
+        this.state.playerShield = 20;
+        this.addLog('COOP', '觸發聖殿靈魂復甦（回復 40% HP），繼續協戰！', 'hue');
+      }
+    }
+
+    this.emit(true);
+  }
+
+  private handleBossDefeated() {
+    const boss = BOSSES[this.state.bossIndex] || BOSSES[0];
+    this.state.score += 1000 * (this.state.bossIndex + 1);
+    this.visual.shake = 0.85;
+    this.visual.bossIntroSec = 0;
+    this.visual.bossAttackAnimSec = 0;
+    spellSynth.stopAwardCelebration();
+    spellSynth.playVictory();
+
+    if (this.state.bossIndex < BOSSES.length - 1) {
+      this.state.phase = 'stage_clear';
+      this.addLog('SYSTEM', `擊敗 ${boss.nameZh}！準備迎戰下一位首領。`, 'positive');
+      spellSynth.speak(`擊敗${boss.nameZh}`);
+    } else {
+      this.state.phase = 'victory';
+      this.addLog('SYSTEM', `全三關制霸！最終總分 ${this.state.score.toLocaleString()}。`, 'positive');
+      spellSynth.speak('恭喜通關，全首領制霸');
+    }
+  }
+
+  private executeBossIntent() {
+    const intent = this.state.intent;
+    const boss = BOSSES[this.state.bossIndex] || BOSSES[0];
+
+    if (intent.kind === 'barrier') {
+      const gain = Math.round((this.state.bossIndex === 2 ? 230 : 170) * this.state.hpScale);
+      this.state.bossShield += gain;
+      if (boss.adaptive) {
+        const pool: SealId[] = ['fire', 'water', 'thunder'];
+        const nextWeak = pool[(this.intentCounter + 1) % pool.length];
+        this.state.bossWeakness = nextWeak;
+        this.addLog('BOSS', `${boss.nameZh} 重構屬性！新弱點：${SEALS[nextWeak].nameZh}，獲得 ${gain} 護盾。`, 'hue');
+      } else {
+        this.addLog('BOSS', `${boss.nameZh} 展開 ${gain} 點護盾！`, 'neutral');
+      }
+      this.spawnFloat(0.74, 0.34, `+${gain} 護盾`, boss.accent, 1.15);
+    } else if (intent.kind === 'seal_break') {
+      // Punish failed Seal-Break Trial: Boss recovers HP + gains emergency Shield!
+      const healBoss = Math.round(140 * this.state.hpScale);
+      const shieldBoss = Math.round(180 * this.state.hpScale);
+      this.state.bossHp = Math.min(this.state.bossMaxHp, this.state.bossHp + healBoss);
+      this.state.bossShield += shieldBoss;
+      this.spawnFloat(0.74, 0.30, '破印失敗！', '#ec5f74', 1.3, `首領回血 +${healBoss} · 護盾 +${shieldBoss}`);
+      this.addLog('BOSS', `未能及時中斷「${intent.nameZh}」！首領回復 ${healBoss} HP 並展開 ${shieldBoss} 護盾！`, 'negative');
+    }
+
+    if (intent.damage > 0) {
+      this.hooks.onHostBossAttack?.(intent.damage, intent.nameZh, intent.kind === 'heavy');
+      this.receiveBossAttack(intent.damage, intent.nameZh, intent.kind === 'heavy');
+    }
+
+    if (this.state.phase === 'fighting') {
+      this.intentCounter++;
+      this.state.intent = this.rollNextIntent(this.state.bossIndex, this.intentCounter);
+    }
+    this.emit(true);
+  }
+
+  tick(dtSec: number) {
+    const dt = Math.min(0.08, Math.max(0.001, dtSec));
+    this.visual.time += dt;
+    this.visual.shake = Math.max(0, this.visual.shake - dt * 2.4);
+    this.visual.bossFlash = Math.max(0, this.visual.bossFlash - dt * 3.2);
+    this.visual.playerFlash = Math.max(0, this.visual.playerFlash - dt * 3.0);
+    this.visual.parryFlash = Math.max(0, this.visual.parryFlash - dt * 2.5);
+    this.visual.ultBeam = Math.max(0, this.visual.ultBeam - dt * 1.45);
+    this.visual.bossIntroSec = Math.max(0, this.visual.bossIntroSec - dt);
+    this.visual.bossAttackAnimSec = Math.max(0, this.visual.bossAttackAnimSec - dt);
+
+    for (let i = this.visual.projectiles.length - 1; i >= 0; i--) {
+      const p = this.visual.projectiles[i];
+      p.progress += dt * (p.kind === 'ultimate' ? 2.2 : 3.0);
+      if (p.progress >= 1) {
+        this.visual.projectiles.splice(i, 1);
+      }
+    }
+
+    for (let i = this.visual.particles.length - 1; i >= 0; i--) {
+      const pt = this.visual.particles[i];
+      pt.age += dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vx *= 0.94;
+      pt.vy *= 0.94;
+      pt.alpha = Math.max(0, 1 - pt.age / pt.maxAge);
+      if (pt.age >= pt.maxAge) {
+        this.visual.particles.splice(i, 1);
+      }
+    }
+
+    for (let i = this.visual.floats.length - 1; i >= 0; i--) {
+      const f = this.visual.floats[i];
+      f.age += dt;
+      f.y -= dt * 0.08;
+      if (f.age >= f.maxAge) {
+        this.visual.floats.splice(i, 1);
+      }
+    }
+
+    if (this.state.phase !== 'fighting') return;
+
+    this.state.elapsedSec += dt;
+    const manaRegen = this.state.guarding ? 4.2 : 7.6;
+    this.state.playerMana = Math.min(this.state.playerMaxMana, this.state.playerMana + manaRegen * dt);
+
+    if (!this.remoteControlled) {
+      if (this.visual.bossIntroSec > 0) {
+        // Hold first attack countdown while Boss completes its 3.82s 「再拔一獎」 entrance
+      } else if (this.state.bossStaggerSec > 0) {
+        this.state.bossStaggerSec = Math.max(0, this.state.bossStaggerSec - dt);
+      } else {
+        // Enraged Boss attacks 32% faster!
+        const pace = this.state.bossEnraged ? 1.32 : 1.0;
+        this.state.intent.remainingSec -= dt * pace;
+        if (this.state.intent.remainingSec <= 0) {
+          this.executeBossIntent();
+        }
+      }
+    }
+
+    this.emit(false);
+  }
+}

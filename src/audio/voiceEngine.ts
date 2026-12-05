@@ -1,0 +1,351 @@
+import type { PitchZone, SealId, VoiceTelemetry } from '../types/game';
+import { CAST_VOICE_KEYWORDS, SEALS, SEAL_ORDER } from '../data/grimoire';
+
+export interface VoiceCallbacks {
+  onShoutCast: (powerMultiplier: number, pitchZone: PitchZone, keyword: string | null) => void;
+  onVoiceSealHint?: (seal: SealId, transcript: string) => void;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
+  onerror: ((ev: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+/**
+ * Real-time microphone acoustic analyzer + Web Speech incantation detector.
+ * Measures RMS energy (volume -> power multiplier 1.0x..1.75x) and fundamental
+ * pitch (Hz -> low: armor break, mid: balanced, high: crit surge), and triggers
+ * spell casts on vocalization peaks or spoken keywords.
+ */
+export class VoiceChantEngine {
+  private ctx: AudioContext | null = null;
+  private stream: MediaStream | null = null;
+  private analyser: AnalyserNode | null = null;
+  private timeBuf: Float32Array<ArrayBuffer> | null = null;
+  private recognition: SpeechRecognitionLike | null = null;
+  private running = false;
+  private rafId = 0;
+
+  private shoutThreshold = 0.12;
+  private lastShoutMs = 0;
+  private peakRms = 0;
+  private simImpulse = 0;
+  private simPitchHz = 240;
+
+  private callbacks: VoiceCallbacks;
+  private telemetry: VoiceTelemetry;
+  private onTelemetry: (t: VoiceTelemetry) => void;
+
+  constructor(callbacks: VoiceCallbacks, onTelemetry: (t: VoiceTelemetry) => void) {
+    this.callbacks = callbacks;
+    this.onTelemetry = onTelemetry;
+    this.telemetry = {
+      active: false,
+      error: null,
+      speechSupported: this.detectSpeechSupport(),
+      speechActive: false,
+      rms: 0,
+      peakRms: 0,
+      pitchHz: 0,
+      pitchZone: 'mid',
+      powerMultiplier: 1.0,
+      lastTranscript: '',
+      lastMatchedKeyword: null,
+      waveform: new Array(40).fill(0),
+    };
+  }
+
+  private detectSpeechSupport(): boolean {
+    if (typeof window === 'undefined') return false;
+    const w = window as unknown as Record<string, unknown>;
+    return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
+  }
+
+  setThreshold(threshold: number) {
+    this.shoutThreshold = Math.max(0.04, Math.min(0.45, threshold));
+  }
+
+  setCallbacks(callbacks: VoiceCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  getTelemetry(): VoiceTelemetry {
+    return this.telemetry;
+  }
+
+  /**
+   * Simulates a voice chant waveform & power surge for Keyboard/Mouse mode
+   * (so players without a mic still see responsive audio telemetry).
+   */
+  triggerSimulatedChant(intensity = 0.72, pitchHz = 260) {
+    this.simImpulse = Math.min(1, Math.max(0.35, intensity));
+    this.simPitchHz = pitchHz;
+    const mult = this.computePowerMultiplier(this.simImpulse * 0.42);
+    const zone = this.classifyPitch(pitchHz);
+    this.telemetry = {
+      ...this.telemetry,
+      rms: this.simImpulse * 0.42,
+      peakRms: Math.max(this.telemetry.peakRms, this.simImpulse * 0.42),
+      pitchHz,
+      pitchZone: zone,
+      powerMultiplier: mult,
+      lastTranscript: '鍵盤詠唱觸發 (Simulated Chant)',
+      lastMatchedKeyword: '詠唱',
+      waveform: Array.from({ length: 40 }, (_, i) =>
+        Math.sin(i * 0.55) * this.simImpulse * Math.sin((i / 39) * Math.PI)
+      ),
+    };
+    this.onTelemetry(this.telemetry);
+  }
+
+  async start(): Promise<void> {
+    if (this.running) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      this.telemetry = { ...this.telemetry, active: false, error: '瀏覽器不支援麥克風擷取，已切換鍵盤詠唱模式。' };
+      this.onTelemetry(this.telemetry);
+      return;
+    }
+
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AC();
+      const source = this.ctx.createMediaStreamSource(this.stream);
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 2048;
+      this.analyser.smoothingTimeConstant = 0.72;
+      source.connect(this.analyser);
+      this.timeBuf = new Float32Array(new ArrayBuffer(this.analyser.fftSize * 4));
+      this.running = true;
+
+      this.startSpeechRecognition();
+      this.telemetry = { ...this.telemetry, active: true, error: null };
+      this.onTelemetry(this.telemetry);
+      this.loop();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '無法開啟麥克風';
+      this.telemetry = {
+        ...this.telemetry,
+        active: false,
+        error: `麥克風未啟用（${msg}），可使用空白鍵或按鈕詠唱。`,
+      };
+      this.onTelemetry(this.telemetry);
+    }
+  }
+
+  stop() {
+    this.running = false;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    if (this.recognition) {
+      try {
+        this.recognition.onend = null;
+        this.recognition.stop();
+      } catch {
+        // ignore
+      }
+      this.recognition = null;
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    if (this.ctx) {
+      void this.ctx.close();
+      this.ctx = null;
+    }
+    this.analyser = null;
+    this.telemetry = {
+      ...this.telemetry,
+      active: false,
+      speechActive: false,
+      rms: 0,
+      powerMultiplier: 1.0,
+      waveform: new Array(40).fill(0),
+    };
+    this.onTelemetry(this.telemetry);
+  }
+
+  private startSpeechRecognition() {
+    if (!this.detectSpeechSupport()) return;
+    const w = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SR) return;
+
+    try {
+      const rec = new SR();
+      rec.lang = 'zh-TW';
+      rec.continuous = true;
+      rec.interimResults = true;
+
+      rec.onresult = (event) => {
+        const idx = event.results.length - 1;
+        if (idx < 0) return;
+        const transcript = (event.results[idx][0]?.transcript || '').trim();
+        if (!transcript) return;
+        const lower = transcript.toLowerCase();
+
+        // Check cast keywords first
+        const castHit = CAST_VOICE_KEYWORDS.find((kw) => lower.includes(kw));
+        // Check elemental seal keywords
+        let sealHit: SealId | null = null;
+        let sealKw: string | null = null;
+        for (const sId of SEAL_ORDER) {
+          const hit = SEALS[sId].voiceKeywords.find((kw) => lower.includes(kw));
+          if (hit) {
+            sealHit = sId;
+            sealKw = hit;
+            break;
+          }
+        }
+
+        const matched = castHit || sealKw;
+        this.telemetry = {
+          ...this.telemetry,
+          lastTranscript: transcript.slice(-24),
+          lastMatchedKeyword: matched || this.telemetry.lastMatchedKeyword,
+        };
+
+        const now = performance.now();
+        if (sealHit && this.callbacks.onVoiceSealHint) {
+          this.callbacks.onVoiceSealHint(sealHit, transcript);
+        }
+
+        if ((castHit || sealHit) && now - this.lastShoutMs > 620) {
+          this.lastShoutMs = now;
+          const mult = Math.max(1.22, this.telemetry.powerMultiplier + 0.15);
+          this.callbacks.onShoutCast(
+            Math.min(1.75, mult),
+            this.telemetry.pitchZone,
+            matched || transcript.slice(-6)
+          );
+        }
+      };
+
+      rec.onerror = () => {
+        // Silent recovery on no-speech / aborted
+      };
+
+      rec.onend = () => {
+        if (this.running) {
+          try {
+            rec.start();
+          } catch {
+            // ignore restart race
+          }
+        }
+      };
+
+      rec.start();
+      this.recognition = rec;
+      this.telemetry = { ...this.telemetry, speechActive: true };
+    } catch {
+      this.telemetry = { ...this.telemetry, speechActive: false };
+    }
+  }
+
+  private computePowerMultiplier(rms: number): number {
+    if (rms < this.shoutThreshold * 0.6) return 1.0;
+    const norm = Math.min(1, (rms - this.shoutThreshold * 0.5) / 0.28);
+    return Number((1.0 + norm * 0.75).toFixed(2));
+  }
+
+  private classifyPitch(hz: number): PitchZone {
+    if (hz <= 0) return 'mid';
+    if (hz < 185) return 'low';
+    if (hz > 315) return 'high';
+    return 'mid';
+  }
+
+  /** Fast autocorrelation fundamental pitch estimator (80 Hz - 650 Hz) */
+  private estimatePitch(buf: Float32Array, sampleRate: number, rms: number): number {
+    if (rms < 0.03) return 0;
+    const minLag = Math.floor(sampleRate / 650);
+    const maxLag = Math.min(buf.length >> 1, Math.floor(sampleRate / 80));
+    let bestLag = -1;
+    let bestCorr = 0;
+
+    // Downsample step 2 for speed (~0.1ms per frame)
+    for (let lag = minLag; lag < maxLag; lag += 2) {
+      let sum = 0;
+      let energy = 0;
+      for (let i = 0; i < maxLag; i += 2) {
+        const a = buf[i];
+        const b = buf[i + lag];
+        sum += a * b;
+        energy += a * a + b * b;
+      }
+      const corr = energy > 0 ? (2 * sum) / energy : 0;
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestLag = lag;
+      }
+    }
+
+    if (bestLag > 0 && bestCorr > 0.45) {
+      return Math.round(sampleRate / bestLag);
+    }
+    return 0;
+  }
+
+  private loop = () => {
+    if (!this.running || !this.analyser || !this.timeBuf || !this.ctx) return;
+
+    this.analyser.getFloatTimeDomainData(this.timeBuf);
+
+    let sumSq = 0;
+    for (let i = 0; i < this.timeBuf.length; i++) {
+      sumSq += this.timeBuf[i] * this.timeBuf[i];
+    }
+    const rms = Math.sqrt(sumSq / this.timeBuf.length);
+    this.peakRms = Math.max(rms, this.peakRms * 0.96);
+
+    const pitchHz = this.estimatePitch(this.timeBuf, this.ctx.sampleRate, rms);
+    const pitchZone = pitchHz > 0 ? this.classifyPitch(pitchHz) : this.telemetry.pitchZone;
+    const mult = this.computePowerMultiplier(rms);
+
+    // 40-bar compact waveform preview
+    const step = Math.floor(this.timeBuf.length / 40);
+    const waveform = new Array<number>(40);
+    for (let i = 0; i < 40; i++) {
+      waveform[i] = Math.max(-1, Math.min(1, this.timeBuf[i * step] * 3.5));
+    }
+
+    const now = performance.now();
+    if (rms >= this.shoutThreshold && now - this.lastShoutMs > 620) {
+      this.lastShoutMs = now;
+      this.callbacks.onShoutCast(mult, pitchZone, null);
+    }
+
+    this.telemetry = {
+      ...this.telemetry,
+      active: true,
+      rms,
+      peakRms: this.peakRms,
+      pitchHz: pitchHz || Math.round(this.telemetry.pitchHz * 0.85),
+      pitchZone,
+      powerMultiplier: mult,
+      waveform,
+    };
+    this.onTelemetry(this.telemetry);
+
+    this.rafId = requestAnimationFrame(this.loop);
+  };
+}
