@@ -1,7 +1,7 @@
 import { BOSS_MOVES, pickBossMove } from '../data/bossMoves';
 import { BOSSES, REQUIRED_SEALS_TO_CAST, SEALS, SPELL_RECIPES, resolveSpell } from '../data/grimoire';
 import { spellSynth } from '../audio/spellSynth';
-import { BOSS_VOICE } from '../data/bossVoice';
+import { BOSS_VOICE, pickVoice } from '../data/bossVoice';
 import type {
   AimState,
   ArenaParticle,
@@ -259,6 +259,8 @@ export class BattleEngine {
     return { ...it, durationSec: dur, remainingSec: dur };
   }
 
+  /** 上一次出招講的話（避免連續講同一句） */
+  private lastVoice: string | null = null;
   private lastMoveKind: BossIntentKind | null = null;
 
   /** 依本幕招式表挑下一招（開場第一招固定是一般攻擊，方便玩家看懂節奏） */
@@ -290,7 +292,7 @@ export class BattleEngine {
       hits: move.hits,
       hitGap: move.hitGap,
       lockSec: move.lockSec,
-      voice: move.voice,
+      voice: (this.lastVoice = pickVoice(move.voice, this.lastVoice) ?? null) ?? undefined,
     };
   }
 
@@ -427,7 +429,7 @@ export class BattleEngine {
     const keepSpells = bossIndex > 0 && this.state.phase === 'stage_clear' ? this.state.spellsCast : 0;
 
     this.state = this.createInitialState(bossIndex, 'fighting', hpScale);
-    spellSynth.preloadBossLines((BOSS_MOVES[bossIndex] ?? []).map((m) => m.voice));
+    spellSynth.preloadBossLines((BOSS_MOVES[bossIndex] ?? []).flatMap((m) => m.voice ?? []));
     this.pendingHits = [];
     this.lastMoveKind = null;
     if (bossIndex > 0 && keepScore > 0) {
@@ -456,7 +458,7 @@ export class BattleEngine {
   /** 擺好某位首領、停在「準備」畫面（從地圖遭遇進來、或回到主畫面時重置） */
   prepareBattle(bossIndex = 0, hpScale = this.state.hpScale || 1.0) {
     this.state = this.createInitialState(bossIndex, 'ready', hpScale);
-    spellSynth.preloadBossLines((BOSS_MOVES[bossIndex] ?? []).map((m) => m.voice));
+    spellSynth.preloadBossLines((BOSS_MOVES[bossIndex] ?? []).flatMap((m) => m.voice ?? []));
     this.pendingHits = [];
     this.lastMoveKind = null;
     this.state.bossIntroTriggerId = this.visual.bossIntroTriggerId;

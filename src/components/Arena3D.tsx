@@ -2160,17 +2160,42 @@ export function Arena3D({
       /** 白底黑字對話泡泡＋指向說話者的像素尾巴（Undertale 敵人台詞） */
       const speechBubble = (text: string, anchorX: number, anchorY: number, size = 24, side: 'left' | 'right' = 'right') => {
         hudCtx.font = `${size}px ${PIXEL_FONT}`;
-        const tw = Math.ceil(hudCtx.measureText(text).width);
         const pad = Math.round(size * 0.6);
+        const measure = (t: string) => hudCtx.measureText(t).width;
+        // 長句換行：每行長度盡量平均；先照逗號分段，太長才逐字斷；標點不放行首
+        const maxTw = Math.max(size * 5, Math.min(wCss - 24 - pad * 2 - size, size * 11));
+        const total = measure(text);
+        const target = total <= maxTw ? maxTw : Math.min(maxTw, total / Math.ceil(total / maxTw) + size * 0.6);
+        const lines: string[] = [];
+        let cur = '';
+        for (const ph of text.split(/(?<=[，、])/)) {
+          if (measure(cur + ph) <= target) {
+            cur += ph;
+            continue;
+          }
+          if (cur) lines.push(cur);
+          cur = '';
+          for (const ch of ph) {
+            if (cur && measure(cur + ch) > target && !/[，、。！？…）」]/.test(ch)) {
+              lines.push(cur);
+              cur = ch;
+            } else {
+              cur += ch;
+            }
+          }
+        }
+        if (cur) lines.push(cur);
+        const lineH = Math.round(size * 1.2);
+        const tw = Math.ceil(Math.max(...lines.map(measure)));
         const bw = tw + pad * 2;
-        const bh = size + pad * 2 - 4;
+        const bh = size + pad * 2 - 4 + lineH * (lines.length - 1);
         let bx = side === 'right' ? anchorX + 26 : anchorX - 26 - bw;
         bx = Math.max(12, Math.min(wCss - bw - 12, bx));
         const by = Math.max(hudTopSafe, Math.min(hCss - 320, anchorY - bh / 2));
         hudCtx.fillStyle = '#ffffff';
         hudCtx.fillRect(Math.round(bx), Math.round(by), Math.round(bw), Math.round(bh));
         // 尾巴：階梯狀像素三角
-        const tailY = Math.round(by + bh / 2 - 6);
+        const tailY = Math.round(by + Math.min(bh / 2, size) - 6);
         for (let i = 0; i < 4; i++) {
           if (side === 'right') hudCtx.fillRect(Math.round(bx) - (i + 1) * 4, tailY + i * 3, 4, 12 - i * 3);
           else hudCtx.fillRect(Math.round(bx + bw) + i * 4, tailY + i * 3, 4, 12 - i * 3);
@@ -2178,7 +2203,8 @@ export function Arena3D({
         hudCtx.textAlign = 'left';
         hudCtx.textBaseline = 'middle';
         hudCtx.fillStyle = '#000000';
-        hudCtx.fillText(text, Math.round(bx + pad), Math.round(by + bh / 2 + 1));
+        lines.forEach((l, i) => hudCtx.fillText(l, Math.round(bx + pad), Math.round(by + pad + size / 2 - 1 + i * lineH)));
+        return { x: bx, y: by, w: bw, h: bh };
       };
 
       hudCtx.textAlign = 'center';
@@ -2235,12 +2261,15 @@ export function Arena3D({
           const big = showIntroShout ? '再拔一獎！！' : vis.bossLineText;
           // 震動感：每 2 幀位移 1px
           const jx = Math.floor(vis.time * 30) % 2;
-          speechBubble(big, mouthPt.x + jx, mouthPt.y, big.length > 7 ? 24 : 36, side);
+          const rect = speechBubble(big, mouthPt.x + jx, mouthPt.y, big.length > 7 ? 24 : 36, side);
           if (showAttackShout && vis.bossAttackName) {
-            const by = Math.max(hudTopSafe, Math.min(hCss - 320, mouthPt.y - 31)) + 66;
-            const lx = side === 'right' ? Math.min(wCss - 160, mouthPt.x + 26) : Math.max(12, mouthPt.x - 26 - 200);
+            // 招式名放在泡泡正下方，不跟泡泡重疊
+            const label = `* ${vis.bossAttackName}`;
+            hudCtx.font = `24px ${PIXEL_FONT}`;
+            const lw = Math.ceil(hudCtx.measureText(label).width);
+            const lx = Math.max(12, Math.min(wCss - lw - 12, side === 'right' ? rect.x : rect.x + rect.w - lw));
             hudCtx.textAlign = 'left';
-            pixelText(`* ${vis.bossAttackName}`, lx, by, 24, '#ffe11a');
+            pixelText(label, lx, rect.y + rect.h + 20, 24, '#ffe11a');
             hudCtx.textAlign = 'center';
           }
         } else if (isIntroActive && introElapsed < 1.52) {

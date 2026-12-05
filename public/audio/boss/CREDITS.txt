@@ -1,6 +1,10 @@
-本資料夾的語音片段節錄自東森新聞（EBC）報導〈學生畢典怒撕獎狀！控內湖高工「評選不公」〉中當事學生的受訪原音，
+本資料夾的語音片段節錄自以下新聞報導中當事學生的受訪 / 現場原音：
+- 東森新聞（EBC）〈學生畢典怒撕獎狀！控內湖高工「評選不公」〉
+  voice-angry / cancel / question / teacher / recuse / absent / unfinished
+- 華視新聞（CTS）〈畢典撕獎狀怒吼控遭欺.拔獎　校方：評獎合乎規定〉（2026-06-23）
+  voice-delay / noreply / lower / first / notice / opaque
 僅作為本黑客松作品對該新聞事件之評論 / 致敬用途，版權歸原權利人所有，不屬於本專案授權範圍。
-處理：依字詞時間軸剪出單句、峰值正規化、轉為單聲道 AAC。
+處理：依字詞時間軸剪出單句（只取當事學生本人說的話，不含記者旁白）、峰值正規化、轉為單聲道 AAC。
 
-Voice excerpts are taken from an EBC news report (interview audio of the student involved).
+Voice excerpts are taken from EBC and CTS news reports (interview audio of the student involved).
 Used here only as commentary / tribute in a hackathon project. All rights belong to their owners.
