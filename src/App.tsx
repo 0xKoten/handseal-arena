@@ -31,6 +31,8 @@ import { CastChargeRing } from './components/GestureGuide';
 import { BattleBox } from './components/hud/BattleBox';
 import { HeartIcon } from './ui/pixelArt';
 import { VsEntranceOverlay } from './components/VsEntranceOverlay';
+import { preloadVsPortraits } from './components/VsPortrait3D';
+import { GestureDemoOverlay } from './components/GestureDemoOverlay';
 import { GrimoireView } from './components/GrimoireView';
 import { CalibrationView } from './components/CalibrationView';
 import { BossBar } from './components/hud/BossBar';
@@ -44,6 +46,13 @@ import { Overworld } from './overworld/Overworld';
 import { adventureSummary, clearAdventure, loadAdventure, newAdventure, saveAdventure, type AdventureState } from './overworld/save';
 import type { DialogLine } from './overworld/mapData';
 import { loadSavedCharacter, saveCharacter, type CharacterId } from './data/characters';
+import {
+  getActiveBuffBadges,
+  hasAllClues,
+  loadProgression,
+  saveProgression,
+  type GameProgression,
+} from './data/progression';
 import { ELEMENT_HEX } from './three/vfx';
 import type {
   AimState,
@@ -54,6 +63,7 @@ import type {
   PublicRoomSummary,
   RoomPlayer,
   RoomState,
+  SealId,
   VoiceTelemetry,
 } from './types/game';
 
@@ -300,6 +310,48 @@ export default function App() {
     return sv ? adventureSummary(sv) : null;
   });
   const [selectReturn, setSelectReturn] = useState<Scene>('title');
+  const [progression, setProgression] = useState<GameProgression>(() => {
+    const p = loadProgression();
+    const sv = loadAdventure();
+    if (!p.campaignCleared && sv && sv.cleared.every(Boolean)) {
+      const upgraded = { ...p, campaignCleared: true };
+      saveProgression(upgraded);
+      return upgraded;
+    }
+    return p;
+  });
+  const updateProgression = useCallback((updater: (prev: GameProgression) => GameProgression) => {
+    setProgression((prev) => {
+      const next = updater(prev);
+      saveProgression(next);
+      return next;
+    });
+  }, []);
+  const [gestureDemoOpen, setGestureDemoOpen] = useState(false);
+
+  // 將實習工廠焊接增益、指導老師特訓與 4/4 線索隱藏奧義同步至戰鬥引擎
+  useEffect(() => {
+    engine.setProgressionBuffs({
+      solderBuff: progression.solderBuff,
+      drillBuff: progression.drillBuff,
+      trueUltUnlocked: hasAllClues(progression),
+    });
+  }, [engine, progression.solderBuff, progression.drillBuff, progression.clues]);
+
+  // 全破三幕時解鎖無盡挑戰模式；無盡模式記錄最高波數與分數
+  useEffect(() => {
+    if (battle.phase === 'victory' && !battle.endless) {
+      updateProgression((prev) => (prev.campaignCleared ? prev : { ...prev, campaignCleared: true }));
+    }
+    if (battle.endless && (battle.phase === 'stage_clear' || battle.phase === 'defeat')) {
+      updateProgression((prev) => {
+        const bestWave = Math.max(prev.bossRushBestWave, battle.endlessWave);
+        const bestScore = Math.max(prev.bossRushBestScore, battle.score);
+        if (bestWave === prev.bossRushBestWave && bestScore === prev.bossRushBestScore) return prev;
+        return { ...prev, bossRushBestWave: bestWave, bossRushBestScore: bestScore };
+      });
+    }
+  }, [battle.phase, battle.endless, battle.endlessWave, battle.score, updateProgression]);
 
   useEffect(() => {
     // 連線房間中被房主開戰時：收起序章、直接切到戰鬥畫面
@@ -312,6 +364,12 @@ export default function App() {
 
   useSceneMusic(scene, { active: !prologueOpen, enabled: musicOn });
   useBattleMusic(battle, { active: scene === 'battle' && !prologueOpen, enabled: musicOn });
+
+  useEffect(() => {
+    if (scene === 'battle') {
+      preloadVsPortraits(characterId);
+    }
+  }, [scene, characterId]);
 
   const cineShotRef = useRef<CinematicShot>('none');
   const [cinematic, setCinematic] = useState<{ key: number; bossIndex: number } | null>(null);
@@ -593,6 +651,10 @@ export default function App() {
   const handleStartOrStage = useCallback(
     (bossIdx: number) => {
       if (isGuest) return;
+      if (engine.getSnapshot().endless) {
+        engine.startEndlessWave(1);
+        return;
+      }
       const scale = room ? room.hpScale : 1.0;
       engine.startBattle(bossIdx, scale);
       if (room && isHost) {
@@ -604,8 +666,20 @@ export default function App() {
 
   const handleNextStage = useCallback(() => {
     if (isGuest) return;
+    const snap = engine.getSnapshot();
+    if (snap.endless) {
+      engine.startEndlessWave(snap.endlessWave + 1);
+      return;
+    }
     handleStartOrStage((battle.bossIndex + 1) % BOSSES.length);
-  }, [battle.bossIndex, handleStartOrStage, isGuest]);
+  }, [battle.bossIndex, engine, handleStartOrStage, isGuest]);
+
+  const startBossRush = useCallback(() => {
+    if (room) return;
+    setMode('free');
+    engine.prepareEndlessBattle();
+    setScene('battle');
+  }, [engine, room]);
 
   const enterOverworld = useCallback((state: AdventureState, notice?: DialogLine[]) => {
     setAdventure(state);
@@ -1146,6 +1220,25 @@ export default function App() {
     simRef.current?.playCombo(preset, holdMsRef.current, performance.now());
   };
 
+  const handleDemoSeal = useCallback(
+    (seal: SealId | 'parting') => {
+      if (!handRef.current.active && !simRunningRef.current) {
+        startSimCamera();
+      }
+      if (!simRunningRef.current) return;
+      if (seal === 'parting') {
+        simRef.current?.triggerParting(performance.now());
+      } else {
+        simRef.current?.setPose(seal, performance.now());
+      }
+    },
+    [startSimCamera]
+  );
+
+  const handleDemoFullCombo = useCallback(() => {
+    playSimCombo(SIM_COMBO_PRESETS[0]);
+  }, []);
+
   const toggleMic = () => {
     if (voice.active) voiceEngineRef.current?.stop();
     else void voiceEngineRef.current?.start();
@@ -1172,6 +1265,12 @@ export default function App() {
   const fighting = battle.phase === 'fighting';
   const STAGE_NUMERALS = ['壹', '貳', '參', '肆'];
   const openGrimoire = (anchor: HTMLElement) => pushScreen('grimoire', anchor);
+  const trueEndingUnlocked = hasAllClues(progression);
+  const activeBuffBadges = useMemo(() => getActiveBuffBadges(progression), [progression]);
+  const endlessRecord =
+    progression.bossRushBestWave > 0
+      ? `最高第 ${progression.bossRushBestWave} 波・${progression.bossRushBestScore.toLocaleString()} 分`
+      : null;
   const phaseProps = {
     battle,
     camActive: hand.active,
@@ -1184,9 +1283,14 @@ export default function App() {
     onNext: handleNextStage,
     onRetry: () => handleStartOrStage(battle.bossIndex),
     onRestartAll: () => handleStartOrStage(0),
+    onStartBossRush: !room ? startBossRush : undefined,
     onOpenGrimoire: openGrimoire,
+    onOpenGestureDemo: () => setGestureDemoOpen(true),
     playerName,
     adventure: mode === 'adventure',
+    trueEnding: trueEndingUnlocked,
+    bossRushBestWave: progression.bossRushBestWave,
+    bossRushBestScore: progression.bossRushBestScore,
     onLeave: handleLeaveBattle,
   };
   const showPhasePanel = battle.phase === 'ready' || battle.phase === 'stage_clear' || battle.phase === 'victory';
@@ -1237,8 +1341,11 @@ export default function App() {
         <TitleScreen
           characterId={characterId}
           saveSummary={saveSummary}
+          endlessUnlocked={progression.campaignCleared}
+          endlessRecord={endlessRecord}
           onAdventure={startAdventure}
           onFreeBattle={() => startFreeBattle(false)}
+          onBossRush={startBossRush}
           onMultiplayer={() => startFreeBattle(true)}
           onSelectCharacter={() => {
             setSelectReturn('title');
@@ -1266,6 +1373,8 @@ export default function App() {
           characterId={characterId}
           playerName={playerName}
           initial={adventure}
+          progression={progression}
+          onUpdateProgression={updateProgression}
           notice={owEntry.notice}
           reduceMotion={reduceMotion}
           onEncounter={handleEncounter}
@@ -1302,30 +1411,36 @@ export default function App() {
               <HeartIcon size={14} />
               <span>結印法師</span>
             </div>
-            <nav className="hud-stages" aria-label="選擇首領關卡">
-              {BOSSES.map((b, idx) => {
-                const active = idx === battle.bossIndex;
-                return (
-                  <button
-                    key={b.id}
-                    type="button"
-                    className={`hud-stage${active ? ' is-active' : ''}`}
-                    disabled={isGuest}
-                    aria-pressed={active}
-                    onClick={() => handleStartOrStage(idx)}
-                    title={`${b.titleZh}：${b.nameZh}`}
-                  >
-                    {STAGE_NUMERALS[idx] ?? idx + 1}
-                  </button>
-                );
-              })}
-            </nav>
+            {battle.endless ? (
+              <span className="hud-endless-badge" title="無盡挑戰模式：血量不重置，每波首領強化">
+                無盡 WAVE {battle.endlessWave} · {Math.round(battle.hpScale * 100)}%
+              </span>
+            ) : (
+              <nav className="hud-stages" aria-label="選擇首領關卡">
+                {BOSSES.map((b, idx) => {
+                  const active = idx === battle.bossIndex;
+                  return (
+                    <button
+                      key={b.id}
+                      type="button"
+                      className={`hud-stage${active ? ' is-active' : ''}`}
+                      disabled={isGuest}
+                      aria-pressed={active}
+                      onClick={() => handleStartOrStage(idx)}
+                      title={`${b.titleZh}：${b.nameZh}`}
+                    >
+                      {STAGE_NUMERALS[idx] ?? idx + 1}
+                    </button>
+                  );
+                })}
+              </nav>
+            )}
             {fighting && !isGuest && (
               <button
                 type="button"
                 className="hud-btn"
                 onClick={() => handleStartOrStage(battle.bossIndex)}
-                title="重新開始本幕"
+                title={battle.endless ? '從第 1 波重新挑戰無盡模式' : '重新開始本幕'}
               >
                 重來
               </button>
@@ -1340,6 +1455,20 @@ export default function App() {
                   {battle.combo} COMBO!
                 </em>
               )}
+            </div>
+          )}
+          {activeBuffBadges.length > 0 && (
+            <div className="hud-buff-strip" aria-label="生效中的校園增益">
+              {activeBuffBadges.map((b) => (
+                <span
+                  key={b.id}
+                  className="hud-buff-pill"
+                  style={{ borderColor: b.accent, color: b.accent }}
+                  title={b.detail}
+                >
+                  ★ {b.label}
+                </span>
+              ))}
             </div>
           )}
         </div>
@@ -1371,6 +1500,15 @@ export default function App() {
             >
               <span className="hud-dot" aria-hidden="true" />
               模擬鏡頭
+            </button>
+            <button
+              type="button"
+              className={`hud-btn${gestureDemoOpen ? ' is-on' : ''}`}
+              onClick={() => setGestureDemoOpen((v) => !v)}
+              aria-pressed={gestureDemoOpen}
+              title="即時手勢教學與一鍵示範小卡"
+            >
+              ? 示範
             </button>
             <button
               type="button"
@@ -1682,6 +1820,17 @@ export default function App() {
           )}
         </div>
 
+        {/* 左側浮動：即時手勢教學／一鍵示範卡片 */}
+        {gestureDemoOpen && scene === 'battle' && (
+          <GestureDemoOverlay
+            variant="floating"
+            detectedSeal={hand.detectedSeal}
+            onDemoSeal={handleDemoSeal}
+            onDemoFullCombo={handleDemoFullCombo}
+            onClose={() => setGestureDemoOpen(false)}
+          />
+        )}
+
         {/* 底部置中：Undertale 戰鬥框 */}
         <div className="hud-bottom-center">
           <BattleBox
@@ -1853,7 +2002,7 @@ export default function App() {
             </div>
 
             {activeModal === 'grimoire' && (
-              <GrimoireView />
+              <GrimoireView trueUltUnlocked={trueEndingUnlocked} />
             )}
 
             {activeModal === 'lab' && (
@@ -1874,6 +2023,8 @@ export default function App() {
                 simCamActive={simCamActive}
                 onToggleSimCam={toggleSimCamera}
                 onToggleMic={toggleMic}
+                onDemoSeal={handleDemoSeal}
+                onDemoFullCombo={handleDemoFullCombo}
                 onSimulateVoice={(intensity, pitchHz) => {
                   voiceEngineRef.current?.triggerSimulatedChant(intensity, pitchHz);
                   spellSynth.playSealChime(pitchHz > 300 ? 'thunder' : 'earth', 0);

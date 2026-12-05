@@ -1,7 +1,8 @@
 import { Camera, Mic, Sparkles, Type, Volume2, Zap } from 'lucide-react';
 import { SEALS } from '../data/grimoire';
-import type { HandTelemetry, VoiceTelemetry } from '../types/game';
+import type { HandTelemetry, SealId, VoiceTelemetry } from '../types/game';
 import type { UiScaleOption } from '../App';
+import { GestureDemoOverlay } from './GestureDemoOverlay';
 
 interface CalibrationViewProps {
   hand: HandTelemetry;
@@ -21,6 +22,8 @@ interface CalibrationViewProps {
   onToggleSimCam: () => void;
   onToggleMic: () => void;
   onSimulateVoice: (intensity: number, pitchHz: number) => void;
+  onDemoSeal?: (seal: SealId | 'parting') => void;
+  onDemoFullCombo?: () => void;
 }
 
 export function CalibrationView({
@@ -41,6 +44,8 @@ export function CalibrationView({
   onToggleSimCam,
   onToggleMic,
   onSimulateVoice,
+  onDemoSeal,
+  onDemoFullCombo,
 }: CalibrationViewProps) {
   return (
     <div className="grid">
@@ -148,6 +153,16 @@ export function CalibrationView({
           </div>
           <span className="pill positive">100% 瀏覽器端推論</span>
         </div>
+      </section>
+
+      {/* Live Gesture Demo Card inside Calibration */}
+      <section className="panel span-12">
+        <GestureDemoOverlay
+          variant="embedded"
+          detectedSeal={hand.detectedSeal}
+          onDemoSeal={onDemoSeal}
+          onDemoFullCombo={onDemoFullCombo}
+        />
       </section>
 
       {/* Voice Calibration Card */}

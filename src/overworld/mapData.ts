@@ -1,5 +1,6 @@
 import type { CharacterId } from '../data/characters';
 import { CHARACTERS, getCharacter } from '../data/characters';
+import { CAMPUS_CLUES, type ClueId } from '../data/progression';
 
 /**
  * 地圖資料：臺北市立內湖高工（56×36 格，每格 16px）。
@@ -82,6 +83,7 @@ export type Dir = 'down' | 'up' | 'left' | 'right';
 export interface Progress {
   cleared: readonly boolean[];
   character: CharacterId;
+  clues?: readonly ClueId[];
 }
 
 export interface DialogLine {
@@ -94,7 +96,10 @@ export type Interaction =
   | { kind: 'talk'; lines: DialogLine[] }
   | { kind: 'save'; lines: DialogLine[] }
   | { kind: 'boss'; bossIndex: number; lines: DialogLine[] }
-  | { kind: 'certificate'; lines: DialogLine[] };
+  | { kind: 'certificate'; lines: DialogLine[] }
+  | { kind: 'solder'; lines: DialogLine[] }
+  | { kind: 'drill'; lines: DialogLine[] }
+  | { kind: 'clue'; clueId: ClueId; lines: DialogLine[] };
 
 const N = (text: string): DialogLine => ({ text });
 const B = (text: string): DialogLine => ({ text, voice: 'txtBoss' });
@@ -104,13 +109,14 @@ const allClear = (p: Progress) => p.cleared.every(Boolean);
 
 export type NpcPreset = 'guard' | 'dean' | 'teacher' | 'girl' | 'boy' | 'glasses' | 'junior' | 'instructor';
 
-/** 角色外觀：法師（由 3D 模型算出的像素圖）、首領、程式繪製的路人、貓、存檔點 */
+/** 角色外觀：法師（由 3D 模型算出的像素圖）、首領、程式繪製的路人、貓、存檔點、閃亮線索 */
 export type SpriteRef =
   | { type: 'mage'; id: CharacterId }
   | { type: 'boss'; bossIndex: number; pose: 'stand' | 'kneel' }
   | { type: 'npc'; preset: NpcPreset }
   | { type: 'cat' }
-  | { type: 'save' };
+  | { type: 'save' }
+  | { type: 'clue' };
 
 export interface OwObject {
   id: string;
@@ -272,19 +278,44 @@ export function buildObjects(p: Progress): OwObject[] {
     ...at(50.5, 17),
     facing: 'left',
     sprite: { type: 'npc', preset: 'instructor' },
-    interact: () =>
-      allClear(p)
-        ? talk(
-            '* 評選程序終於公開透明了。看來我們在實習工廠裡熬過的所有夜晚，沒有白費。',
-            '* 以後有空常回來看看，選手室的焊接台隨時為你們留著。'
-          )
-        : talk(
-            '* 烙鐵拿穩、焊錫點準——控溫 350 度左右最穩定。',
-            '* 旁邊那位是王同學的學弟，最近一直在選手室練習電路板焊接的術科題目。',
-            '* 王同學是我們科裡最拚的選手，初選第一、績優保送卻落得這種結果……連我這指導老師都替他抱不平。',
-            '* 對了，面對暴走的風暴別硬扛：看到重擊前兆就握緊拳頭格擋，就像焊接前先做好防靜電保護一樣。'
-          ),
+    interact: () => ({
+      kind: 'drill',
+      lines: allClear(p)
+        ? [
+            N('* 評選程序終於公開透明了。看來我們在實習工廠裡熬過的所有夜晚，沒有白費。'),
+            N('* 要不要順便來場「30 秒結印限時特訓」，維持一下手感？'),
+          ]
+        : [
+            N('* 烙鐵拿穩、焊錫點準——控溫 350 度左右最穩定。'),
+            N('* 王同學是我們科裡最拚的選手，初選第一、績優保送卻落得這種結果……連我這指導老師都替他抱不平。'),
+            N('* 上戰場前要不要先做一輪「30 秒結印限時特訓」？通過可獲得【導師特訓】戰鬥增益！'),
+          ],
+    }),
   });
+
+  // ---- 校園支線：4 份關鍵真相線索（收集齊全解鎖隱藏終極奧義與真結局） ----
+  const collected = new Set<ClueId>(p.clues ?? []);
+  const clueSpots: Record<ClueId, { x: number; y: number }> = {
+    meeting_minutes: at(35.5, 16), // 三年級教室
+    omitted_list: at(11.5, 16),    // 中庭公佈欄旁
+    junior_board: at(46.5, 25),    // 實習工廠下排焊接台旁
+    appeal_stub: at(48.5, 16),     // 選手室零件櫃旁
+  };
+  for (const clue of CAMPUS_CLUES) {
+    if (collected.has(clue.id)) continue;
+    list.push({
+      id: `clue-${clue.id}`,
+      ...clueSpots[clue.id],
+      facing: 'down',
+      sprite: { type: 'clue' },
+      halfW: 6,
+      interact: () => ({
+        kind: 'clue',
+        clueId: clue.id,
+        lines: clue.lines.map(N),
+      }),
+    });
+  }
 
   // ---- 評審會場：第一幕 ----
   list.push({
@@ -341,7 +372,17 @@ export function buildObjects(p: Progress): OwObject[] {
       trigger: c[2] ? undefined : { x0: 15, y0: 5, x1: 24, y1: 7 },
       interact: () =>
         c[2]
-          ? { kind: 'certificate', lines: [B('「這一次，我收下了。」'), N('* 那位同學把獎狀拿給你看。')] }
+          ? {
+              kind: 'certificate',
+              lines:
+                (p.clues?.length ?? 0) >= CAMPUS_CLUES.length
+                  ? [
+                      B('「你把所有評選紀錄、漏頒名單、測試板和 37 張申訴存根都找回來了……」'),
+                      B('「這一次，大家終於看見完整的真相了。這張獎狀，我收下了！」'),
+                      N('* ★ 真結局達成！那位同學笑著把真正的獎狀交給你看。'),
+                    ]
+                  : [B('「這一次，我收下了。」'), N('* 那位同學把獎狀拿給你看。')],
+            }
           : {
               kind: 'boss',
               bossIndex: 2,
@@ -384,12 +425,18 @@ export function examineTile(ch: string, p: Progress, tx = 0, _ty = 0): Interacti
       }
       return talk('* 「內湖高工・畢業典禮 今日舉行」', '* 下面有人用紅筆寫了一行小字：「再拔一獎」。');
     case 'S':
-      return allClear(p)
-        ? talk('* 專業焊接台。綠色防靜電墊上擺著剛測完波形的電路板。', '* 每一個焊點都飽滿發亮，示波器上是一條漂亮的直線。')
-        : talk(
-            '* 專業焊接台。綠色防靜電墊上放著一塊焊到一半的雙面電路板。',
-            '* 旁邊擺著 350°C 控溫烙鐵、吸錫器、電表與一疊寫滿紅字註解的術科試題本。'
-          );
+      return {
+        kind: 'solder',
+        lines: allClear(p)
+          ? [
+              N('* 專業焊接台。綠色防靜電墊上擺著剛測完波形的電路板，350°C 控溫烙鐵正穩定待命中。'),
+              N('* 要使用這張焊接台進行「精密點焊校準」，強化戰鬥增益嗎？'),
+            ]
+          : [
+              N('* 專業焊接台。綠色防靜電墊上放著 350°C 控溫烙鐵與待焊的濾波電容電路板。'),
+              N('* 抓準時機焊好 3 顆接點就能獲得【精密焊點 / 過載電容】戰鬥增益！要現在開始焊接嗎？'),
+            ],
+      };
     case 'k':
       return talk('* 警衛室。桌上攤著一本訪客登記簿。', '* 最後一行寫著：「申訴人，第 37 次來訪」。');
     case 't':
