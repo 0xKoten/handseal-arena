@@ -563,6 +563,12 @@ export class BattleEngine {
     this.tryMatchSealBreak(seal, fromName);
   }
 
+  clearSeals() {
+    if (this.state.sealQueue.length === 0) return;
+    this.state.sealQueue = [];
+    this.emit(true);
+  }
+
   queueSeal(seal: SealId) {
     if (this.state.playerDown) return;
     if (this.state.sealLock && this.state.sealLock.seal === seal) {

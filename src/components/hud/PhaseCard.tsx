@@ -57,6 +57,7 @@ interface PhaseProps {
   isGuest: boolean;
   reduceMotion: boolean;
   onStart: () => void;
+  onStartSimCam?: () => void;
   onNext: () => void;
   onRetry: () => void;
   onRestartAll: () => void;
@@ -85,6 +86,7 @@ export function PhasePanel({
   isGuest,
   reduceMotion,
   onStart,
+  onStartSimCam,
   onNext,
   onRestartAll,
   onOpenGrimoire,
@@ -116,6 +118,9 @@ export function PhasePanel({
               onSelect: onStart,
               disabled: isGuest,
             },
+            ...(!camActive && !isGuest && onStartSimCam
+              ? [{ label: '模擬鏡頭・開戰（免實體鏡頭）', onSelect: onStartSimCam }]
+              : []),
             { label: '手勢魔導書', onSelect: onOpenGrimoire },
             ...leave,
           ]}

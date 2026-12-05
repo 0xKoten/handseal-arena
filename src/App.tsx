@@ -5,10 +5,11 @@ import { VoiceChantEngine } from './audio/voiceEngine';
 import { spellSynth } from './audio/spellSynth';
 import { utSfx } from './audio/utSfx';
 import { useBattleSfx } from './audio/useBattleSfx';
-import { useBattleMusic } from './audio/useBattleMusic';
+import { useBattleMusic, useSceneMusic } from './audio/useBattleMusic';
 import { MultiplayerClient } from './net/multiplayer';
 import { useScreenStack } from './ui/useScreenStack';
 import {
+  classifyTrackedHands,
   createStabilityState,
   detectFrame,
   drawHandSkeletonOverlay,
@@ -16,7 +17,15 @@ import {
   resetHandLandmarker,
   resetPartingGesture,
   tickSealStability,
+  type SealStabilityState,
 } from './vision/handTracker';
+import type { ClassificationResult } from './vision/handClassifier';
+import {
+  HandSimulator,
+  SIM_COMBO_PRESETS,
+  type SimComboPreset,
+  type SimPoseId,
+} from './vision/handSimulator';
 import { Arena3D } from './components/Arena3D';
 import { CastChargeRing } from './components/GestureGuide';
 import { BattleBox } from './components/hud/BattleBox';
@@ -301,6 +310,7 @@ export default function App() {
     }
   }, [battle.phase, room]);
 
+  useSceneMusic(scene, { active: !prologueOpen, enabled: musicOn });
   useBattleMusic(battle, { active: scene === 'battle' && !prologueOpen, enabled: musicOn });
 
   const cineShotRef = useRef<CinematicShot>('none');
@@ -369,6 +379,19 @@ export default function App() {
   const camStreamRef = useRef<MediaStream | null>(null);
   const camRunningRef = useRef(false);
   const camRafRef = useRef(0);
+  const [simCamActive, setSimCamActive] = useState(false);
+  const simRunningRef = useRef(false);
+  const simRafRef = useRef(0);
+  const simRef = useRef<HandSimulator | null>(null);
+  if (!simRef.current) simRef.current = new HandSimulator();
+  const simStabilityRef = useRef<SealStabilityState | null>(null);
+  const [simUi, setSimUi] = useState<{
+    pose: SimPoseId;
+    handCount: 1 | 2;
+    partingActive: boolean;
+    comboLabel: string | null;
+  }>({ pose: 'relaxed', handCount: 2, partingActive: false, comboLabel: null });
+  const simUiLastRef = useRef(simUi);
   const holdMsRef = useRef(holdMs);
   holdMsRef.current = holdMs;
   const voiceEngineRef = useRef<VoiceChantEngine | null>(null);
@@ -426,9 +449,9 @@ export default function App() {
     const onClick = (e: MouseEvent) => {
       const el = (e.target as Element | null)?.closest?.(CLICK_SEL) ?? null;
       if (el && !isDisabled(el)) utSfx.play('select', { throttleMs: 60 });
-      // 滑鼠點過的 HUD 開關（鏡頭 / 麥克風 / 關卡 / 重來）立刻移除焦點：
+      // 滑鼠點過的 HUD 開關（鏡頭 / 麥克風 / 關卡 / 重來 / 模擬姿勢）立刻移除焦點：
       // 否則之後按空白鍵或 Enter 會再次觸發，鏡頭就被「莫名其妙」關掉
-      if (e.detail > 0 && el instanceof HTMLElement && el.closest('.hud-toolbar, .hud-top-left')) {
+      if (e.detail > 0 && el instanceof HTMLElement && el.closest('.hud-toolbar, .hud-top-left, .hud-sim-panel')) {
         el.blur();
       }
     };
@@ -449,10 +472,21 @@ export default function App() {
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
       if (e.key === 'v' || e.key === 'V') toggleCameraMode();
       else if (e.key === 'f' || e.key === 'F') void toggleFullscreen();
+      else if (simRunningRef.current && sceneRef.current === 'battle' && !isModalTop) {
+        if (e.key === '1') simRef.current?.setPose('fire', performance.now());
+        else if (e.key === '2') simRef.current?.setPose('water', performance.now());
+        else if (e.key === '3') simRef.current?.setPose('thunder', performance.now());
+        else if (e.key === '4') simRef.current?.setPose('earth', performance.now());
+        else if (e.key === '0' || e.key === 'c' || e.key === 'C') simRef.current?.setPose('relaxed', performance.now());
+        else if (e.key === ' ' && engineRef.current?.peekSnapshot().phase === 'fighting' && t?.tagName !== 'BUTTON') {
+          e.preventDefault();
+          simRef.current?.triggerParting(performance.now());
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [toggleCameraMode, toggleFullscreen]);
+  }, [toggleCameraMode, toggleFullscreen, isModalTop]);
 
   useEffect(() => {
     const client = new MultiplayerClient({
@@ -590,9 +624,9 @@ export default function App() {
       enterOverworld(
         saved ?? newAdventure(),
         saved
-          ? [{ text: '* （你回到了熟悉的校園。）' }]
+          ? [{ text: '* （你回到了熟悉的內湖高工。）' }]
           : [
-              { text: '* 你站在校門口。' },
+              { text: '* 你站在內湖高工的校門口。' },
               { text: '* 遠處的大禮堂，傳來畢業典禮的音樂……' },
               { text: '* ……還有一陣不甘心的怒吼。' },
             ]
@@ -731,6 +765,129 @@ export default function App() {
     voiceEngineRef.current?.setThreshold(shoutThreshold);
   }, [shoutThreshold]);
 
+  const processDetectedHands = useCallback(
+    (
+      landmarks: HandTelemetry['landmarks'],
+      classification: ClassificationResult,
+      stability: SealStabilityState,
+      now: number,
+      currentFps: number
+    ) => {
+      const { lockedSeal, holdProgress } = tickSealStability(stability, classification, now, holdMsRef.current);
+
+      engineRef.current?.setGuarding(classification.seal === 'earth' && classification.confidence > 0.72);
+      const snapCur = engineRef.current?.peekSnapshot();
+      const curQueueLen = snapCur ? snapCur.sealQueue.length : 0;
+      const hasCompletedSeals = curQueueLen >= REQUIRED_SEALS_TO_CAST;
+      const isSealBreakTrial = snapCur?.intent.kind === 'seal_break';
+      // Once 3 seals are complete, freeze seal queuing (unless doing Boss Seal-Break) so parting gesture is never interrupted!
+      const canQueueSeal = !hasCompletedSeals || isSealBreakTrial;
+      if (lockedSeal && canQueueSeal && !classification.releasing && !classification.partingTriggered) {
+        engineRef.current?.queueSeal(lockedSeal);
+        // Reset parting arming only while building up to seal #3 so finishing seal #3 never misfires!
+        if (curQueueLen < REQUIRED_SEALS_TO_CAST) {
+          resetPartingGesture();
+        }
+      }
+
+      // Dual-Hand Center-to-Outward Parting Launch — strictly requires completed 3-seal weave!
+      if (classification.partingTriggered && engineRef.current) {
+        const snapNow = engineRef.current.peekSnapshot();
+        if (snapNow.phase === 'fighting') {
+          const ve = voiceEngineRef.current;
+          const vt = ve?.getTelemetry();
+          const mult = vt && vt.active ? Math.max(1.0, vt.powerMultiplier) : 1.0;
+          const zone: PitchZone = vt && vt.active ? vt.pitchZone : 'mid';
+          const kw = vt && vt.active ? vt.lastMatchedKeyword : null;
+          engineRef.current.castQueuedSpell(mult, zone, kw, aimStateRef.current);
+        }
+      }
+
+      const ov = camCanvasRef.current;
+      if (ov) {
+        const rect = ov.getBoundingClientRect();
+        const w = Math.max(120, Math.floor(rect.width));
+        const h = Math.max(90, Math.floor(rect.height));
+        if (ov.width !== w || ov.height !== h) {
+          ov.width = w;
+          ov.height = h;
+        }
+        const ctx = ov.getContext('2d');
+        if (ctx) {
+          drawHandSkeletonOverlay(
+            ctx,
+            w,
+            h,
+            landmarks,
+            classification.seal,
+            classification.releasing ? castProgressRef.current : holdProgress,
+            classification.dualHandReady || classification.releasing,
+            simRunningRef.current
+          );
+        }
+      }
+
+      const nextHand: HandTelemetry = {
+        active: true,
+        loading: false,
+        error: null,
+        handsCount: landmarks.length,
+        detectedSeal: classification.seal,
+        releasing: classification.releasing,
+        partingArmed: classification.partingArmed,
+        partingProgress: classification.partingProgress,
+        confidence: classification.confidence,
+        holdProgress,
+        dualHandReady: classification.dualHandReady,
+        fingerStates: classification.fingerStates,
+        pinchRatio: classification.pinchRatio,
+        fps: currentFps,
+        landmarks,
+      };
+      handRef.current = nextHand;
+      // 只有畫面上看得到的欄位變了才更新 React；FPS 每秒更新一次；校準畫面開著時即時更新
+      const shown = handUiRef.current;
+      const nowMs = performance.now();
+      if (
+        !shown ||
+        shown.handsCount !== nextHand.handsCount ||
+        shown.detectedSeal !== nextHand.detectedSeal ||
+        shown.releasing !== nextHand.releasing ||
+        shown.dualHandReady !== nextHand.dualHandReady ||
+        shown.partingArmed !== nextHand.partingArmed ||
+        nowMs - handUiAtRef.current >= (labOpenRef.current ? 66 : 1000)
+      ) {
+        handUiRef.current = nextHand;
+        handUiAtRef.current = nowMs;
+        setHand(nextHand);
+      }
+      if (engineRef.current) {
+        updateCastProgressFromState(nextHand, engineRef.current.peekSnapshot());
+      }
+    },
+    [updateCastProgressFromState]
+  );
+
+  const stopSimCamera = useCallback(() => {
+    simRunningRef.current = false;
+    if (simRafRef.current) {
+      cancelAnimationFrame(simRafRef.current);
+      simRafRef.current = 0;
+    }
+    setSimCamActive(false);
+    simStabilityRef.current = null;
+    simRef.current?.reset();
+    if (!camRunningRef.current) {
+      engineRef.current?.setGuarding(false);
+      handRef.current = INITIAL_HAND;
+      castProgressRef.current = 0;
+      chargeStartedAudioRef.current = false;
+      setCastProgress(0);
+      handUiRef.current = null;
+      setHand((prev) => ({ ...INITIAL_HAND, error: prev.error }));
+    }
+  }, []);
+
   const stopCamera = useCallback(() => {
     camRunningRef.current = false;
     if (camRafRef.current) {
@@ -752,10 +909,70 @@ export default function App() {
     setHand((prev) => ({ ...INITIAL_HAND, error: prev.error }));
   }, []);
 
-  useEffect(() => () => stopCamera(), [stopCamera]);
+  useEffect(() => () => {
+    stopCamera();
+    stopSimCamera();
+  }, [stopCamera, stopSimCamera]);
+
+  const startSimCamera = useCallback(() => {
+    if (simRunningRef.current) return;
+    if (camRunningRef.current) stopCamera();
+    const sim = simRef.current!;
+    sim.reset(performance.now());
+    const stability = createStabilityState();
+    simStabilityRef.current = stability;
+    simRunningRef.current = true;
+    setSimCamActive(true);
+    setHand((prev) => ({ ...prev, active: true, loading: false, error: null }));
+
+    let frames = 0;
+    let fpsStamp = performance.now();
+    let currentFps = 60;
+
+    const tickSim = () => {
+      if (!simRunningRef.current) return;
+      const now = performance.now();
+      frames++;
+      if (now - fpsStamp >= 1000) {
+        currentFps = frames;
+        frames = 0;
+        fpsStamp = now;
+      }
+
+      if (sceneRef.current === 'battle') {
+        const stability = simStabilityRef.current ?? createStabilityState();
+        simStabilityRef.current = stability;
+        const step = sim.tick(now);
+        const { landmarks, classification } = classifyTrackedHands(step.landmarks, step.landmarks, now);
+        processDetectedHands(landmarks, classification, stability, now, currentFps);
+
+        const prevUi = simUiLastRef.current;
+        if (
+          prevUi.pose !== step.pose ||
+          prevUi.handCount !== step.handCount ||
+          prevUi.partingActive !== step.partingActive ||
+          prevUi.comboLabel !== step.comboLabel
+        ) {
+          const nextUi = {
+            pose: step.pose,
+            handCount: step.handCount,
+            partingActive: step.partingActive,
+            comboLabel: step.comboLabel,
+          };
+          simUiLastRef.current = nextUi;
+          setSimUi(nextUi);
+        }
+      }
+
+      simRafRef.current = requestAnimationFrame(tickSim);
+    };
+
+    simRafRef.current = requestAnimationFrame(tickSim);
+  }, [processDetectedHands, stopCamera]);
 
   const startCamera = useCallback(async () => {
     if (camRunningRef.current) return;
+    if (simRunningRef.current) stopSimCamera();
     if (!navigator.mediaDevices?.getUserMedia) {
       setHand((prev) => ({ ...prev, error: '瀏覽器不支援鏡頭' }));
       return;
@@ -878,96 +1095,7 @@ export default function App() {
 
             const { landmarks, classification } = detectFrame(landmarker, v, now);
             detectErrors = 0;
-            const { lockedSeal, holdProgress } = tickSealStability(stability, classification, now, holdMsRef.current);
-
-            engineRef.current?.setGuarding(classification.seal === 'earth' && classification.confidence > 0.72);
-            const snapCur = engineRef.current?.peekSnapshot();
-            const curQueueLen = snapCur ? snapCur.sealQueue.length : 0;
-            const hasCompletedSeals = curQueueLen >= REQUIRED_SEALS_TO_CAST;
-            const isSealBreakTrial = snapCur?.intent.kind === 'seal_break';
-            // Once 3 seals are complete, freeze seal queuing (unless doing Boss Seal-Break) so parting gesture is never interrupted!
-            const canQueueSeal = !hasCompletedSeals || isSealBreakTrial;
-            if (lockedSeal && canQueueSeal && !classification.releasing && !classification.partingTriggered) {
-              engineRef.current?.queueSeal(lockedSeal);
-              // Reset parting arming only while building up to seal #3 so finishing seal #3 never misfires!
-              if (curQueueLen < REQUIRED_SEALS_TO_CAST) {
-                resetPartingGesture();
-              }
-            }
-
-            // Dual-Hand Center-to-Outward Parting Launch — strictly requires completed 3-seal weave!
-            if (classification.partingTriggered && engineRef.current) {
-              const snapNow = engineRef.current.peekSnapshot();
-              if (snapNow.phase === 'fighting') {
-                const ve = voiceEngineRef.current;
-                const vt = ve?.getTelemetry();
-                const mult = vt && vt.active ? Math.max(1.0, vt.powerMultiplier) : 1.0;
-                const zone: PitchZone = vt && vt.active ? vt.pitchZone : 'mid';
-                const kw = vt && vt.active ? vt.lastMatchedKeyword : null;
-                engineRef.current.castQueuedSpell(mult, zone, kw, aimStateRef.current);
-              }
-            }
-
-            const ov = camCanvasRef.current;
-            if (ov) {
-              const rect = ov.getBoundingClientRect();
-              const w = Math.max(120, Math.floor(rect.width));
-              const h = Math.max(90, Math.floor(rect.height));
-              if (ov.width !== w || ov.height !== h) {
-                ov.width = w;
-                ov.height = h;
-              }
-              const ctx = ov.getContext('2d');
-              if (ctx) {
-                drawHandSkeletonOverlay(
-                  ctx,
-                  w,
-                  h,
-                  landmarks,
-                  classification.seal,
-                  classification.releasing ? castProgressRef.current : holdProgress,
-                  classification.dualHandReady || classification.releasing
-                );
-              }
-            }
-
-            const nextHand: HandTelemetry = {
-              active: true,
-              loading: false,
-              error: null,
-              handsCount: landmarks.length,
-              detectedSeal: classification.seal,
-              releasing: classification.releasing,
-              partingArmed: classification.partingArmed,
-              partingProgress: classification.partingProgress,
-              confidence: classification.confidence,
-              holdProgress,
-              dualHandReady: classification.dualHandReady,
-              fingerStates: classification.fingerStates,
-              pinchRatio: classification.pinchRatio,
-              fps: currentFps,
-              landmarks,
-            };
-            handRef.current = nextHand;
-            // 只有畫面上看得到的欄位變了才更新 React；FPS 每秒更新一次；校準畫面開著時即時更新
-            const shown = handUiRef.current;
-            const nowMs = performance.now();
-            if (
-              !shown ||
-              shown.handsCount !== nextHand.handsCount ||
-              shown.detectedSeal !== nextHand.detectedSeal ||
-              shown.releasing !== nextHand.releasing ||
-              shown.dualHandReady !== nextHand.dualHandReady ||
-              shown.partingArmed !== nextHand.partingArmed ||
-              nowMs - handUiAtRef.current >= (labOpenRef.current ? 66 : 1000)
-            ) {
-              handUiRef.current = nextHand;
-              handUiAtRef.current = nowMs;
-              setHand(nextHand);
-            }
-            if (engineRef.current) {
-              updateCastProgressFromState(nextHand, engineRef.current.peekSnapshot());
-            }
+            processDetectedHands(landmarks, classification, stability, now, currentFps);
           }
         } catch (err) {
           // 單幀錯誤不再讓整個追蹤迴圈停擺；連續失敗才重建辨識器（例如 GPU context 遺失）
@@ -999,11 +1127,23 @@ export default function App() {
       stopCamera();
       setHand({ ...INITIAL_HAND, error: msg });
     }
-  }, [stopCamera, updateCastProgressFromState]);
+  }, [processDetectedHands, stopCamera, stopSimCamera]);
 
   const toggleCamera = () => {
-    if (hand.active) stopCamera();
+    if (camRunningRef.current) stopCamera();
     else void startCamera();
+  };
+
+  const toggleSimCamera = () => {
+    if (simRunningRef.current) stopSimCamera();
+    else startSimCamera();
+  };
+
+  const playSimCombo = (preset: SimComboPreset) => {
+    if (!simRunningRef.current) startSimCamera();
+    engineRef.current?.clearSeals();
+    simStabilityRef.current = createStabilityState();
+    simRef.current?.playCombo(preset, holdMsRef.current, performance.now());
   };
 
   const toggleMic = () => {
@@ -1019,6 +1159,13 @@ export default function App() {
     }
   }, [hand.active, hand.loading, startCamera, voice.active, isGuest, battle.phase, battle.bossIndex, handleStartOrStage]);
 
+  const enableSimCamAndStart = useCallback(() => {
+    if (!simRunningRef.current) startSimCamera();
+    if (!isGuest && battle.phase !== 'fighting') {
+      handleStartOrStage(battle.bossIndex);
+    }
+  }, [startSimCamera, isGuest, battle.phase, battle.bossIndex, handleStartOrStage]);
+
   const previewRecipe = useMemo(() => resolveSpell(battle.sealQueue), [battle.sealQueue]);
   const sealsComplete = battle.sealQueue.length >= REQUIRED_SEALS_TO_CAST;
   const readyForUlt = sealsComplete && battle.ultGauge >= 100;
@@ -1033,6 +1180,7 @@ export default function App() {
     isGuest,
     reduceMotion,
     onStart: enableSensorsAndStart,
+    onStartSimCam: enableSimCamAndStart,
     onNext: handleNextStage,
     onRetry: () => handleStartOrStage(battle.bossIndex),
     onRestartAll: () => handleStartOrStage(0),
@@ -1134,6 +1282,7 @@ export default function App() {
       <VsEntranceOverlay
         triggerId={battle.bossIntroTriggerId}
         bossIndex={battle.bossIndex}
+        characterId={characterId}
         playerName={playerName}
         reduceMotion={reduceMotion}
       />
@@ -1204,14 +1353,24 @@ export default function App() {
           <div className="hud-toolbar" role="toolbar" aria-label="感測與系統控制">
             <button
               type="button"
-              className={`hud-btn sensor${hand.active ? ' is-on' : ''}${hand.error ? ' is-error' : ''}`}
+              className={`hud-btn sensor${hand.active && !simCamActive ? ' is-on' : ''}${hand.error ? ' is-error' : ''}`}
               onClick={toggleCamera}
               disabled={hand.loading}
-              aria-pressed={hand.active}
-              title={hand.error ? `鏡頭錯誤：${hand.error}` : hand.active ? '關閉鏡頭' : '開啟鏡頭'}
+              aria-pressed={hand.active && !simCamActive}
+              title={hand.error ? `鏡頭錯誤：${hand.error}` : hand.active && !simCamActive ? '關閉鏡頭' : '開啟鏡頭'}
             >
               <span className="hud-dot" aria-hidden="true" />
               {hand.loading ? '載入中' : '鏡頭'}
+            </button>
+            <button
+              type="button"
+              className={`hud-btn sensor${simCamActive ? ' is-on' : ''}`}
+              onClick={toggleSimCamera}
+              aria-pressed={simCamActive}
+              title={simCamActive ? '關閉模擬鏡頭' : '開啟模擬鏡頭（無實體攝影機時擺出攻擊姿勢）'}
+            >
+              <span className="hud-dot" aria-hidden="true" />
+              模擬鏡頭
             </button>
             <button
               type="button"
@@ -1246,7 +1405,7 @@ export default function App() {
               aria-haspopup="menu"
               aria-controls="hud-settings-menu"
               onClick={(e) => toggleScreen('menu', e.currentTarget)}
-              title="更多設定（視角 / 全螢幕 / 魔導書 / 校準 / 介面縮放）"
+              title="更多設定（視角 / 全螢幕 / 魔導書 / 校準 / 介面縮放 / 返回主選單）"
             >
               選單
             </button>
@@ -1324,7 +1483,7 @@ export default function App() {
                 <span className="ut-menu-heart" aria-hidden="true">
                   <HeartIcon size={14} />
                 </span>
-                <span>戰鬥音樂</span>
+                <span>背景音樂</span>
                 <em>{musicOn ? 'ON' : 'OFF'}</em>
               </button>
               <button type="button" role="menuitem" className="hud-menu-item" onClick={() => replaceTopScreen('grimoire')}>
@@ -1338,6 +1497,20 @@ export default function App() {
                   <HeartIcon size={14} />
                 </span>
                 <span>感測校準</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="hud-menu-item"
+                onClick={() => {
+                  popScreen();
+                  goTitle();
+                }}
+              >
+                <span className="ut-menu-heart" aria-hidden="true">
+                  <HeartIcon size={14} />
+                </span>
+                <span>返回主選單</span>
               </button>
             </div>
           )}
@@ -1524,17 +1697,137 @@ export default function App() {
           />
         </div>
 
-        {/* 右下：鏡頭子畫面 */}
-        <div className="ut-box hud-pip" style={{ display: hand.active ? 'block' : 'none' }}>
-          <span className="hud-pip-live">● REC {hand.fps}FPS</span>
-          {camReconnecting && <span className="hud-pip-status">* 鏡頭重新連線中……</span>}
-          {hand.detectedSeal && (
-            <span className="hud-pip-seal" style={{ '--seal': ELEMENT_HEX[hand.detectedSeal] } as React.CSSProperties}>
-              {SEALS[hand.detectedSeal].kanji}
-            </span>
+        {/* 右下：模擬鏡頭姿勢面板 + 鏡頭子畫面 */}
+        <div className="hud-pip-stack" style={{ display: hand.active ? 'flex' : 'none' }}>
+          {simCamActive && (
+            <div className="ut-box hud-sim-panel" role="region" aria-label="模擬鏡頭姿勢控制">
+              <div className="hud-sim-head">
+                <strong>* 模擬鏡頭</strong>
+                <div className="hud-sim-head-actions">
+                  <button
+                    type="button"
+                    className="hud-btn sm"
+                    onClick={() => {
+                      const next: 1 | 2 = simUi.handCount === 2 ? 1 : 2;
+                      simRef.current?.setHandCount(next);
+                      setSimUi((prev) => ({ ...prev, handCount: next }));
+                    }}
+                    title="切換單手或雙手"
+                  >
+                    {simUi.handCount === 2 ? '雙手' : '單手'}
+                  </button>
+                  <button type="button" className="hud-btn sm" onClick={stopSimCamera} aria-label="關閉模擬鏡頭">
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              <div className="hud-sim-seals" role="group" aria-label="基本手印姿勢">
+                {(['fire', 'water', 'thunder', 'earth'] as const).map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`hud-btn sm hud-sim-seal${simUi.pose === id && !simUi.comboLabel ? ' is-on' : ''}`}
+                    style={{ '--seal': ELEMENT_HEX[id] } as React.CSSProperties}
+                    onClick={() => simRef.current?.setPose(id, performance.now())}
+                    title={SEALS[id].gestureZh}
+                  >
+                    {SEALS[id].kanji} {SEALS[id].nameZh.slice(0, 1)}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`hud-btn sm${simUi.pose === 'relaxed' && !simUi.partingActive && !simUi.comboLabel ? ' is-on' : ''}`}
+                  onClick={() => simRef.current?.setPose('relaxed', performance.now())}
+                  title="放開目前手印（可再結同一印）"
+                >
+                  放開
+                </button>
+                <button
+                  type="button"
+                  className={`hud-btn sm primary${simUi.partingActive ? ' is-on' : ''}`}
+                  onClick={() => simRef.current?.triggerParting(performance.now())}
+                  title="雙手合攏後向兩側划開施放已結法印"
+                >
+                  划開施法
+                </button>
+              </div>
+
+              <div className="hud-sim-fingers" role="group" aria-label="單指姿勢微調">
+                {([
+                  ['thumb', '拇'],
+                  ['index', '食'],
+                  ['middle', '中'],
+                  ['ring', '無'],
+                  ['pinky', '小'],
+                ] as const).map(([key, label]) => {
+                  const up = simRef.current?.getFingerStates()[key] ?? false;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`hud-btn sm${up ? ' is-on' : ''}`}
+                      onClick={() => {
+                        const sim = simRef.current;
+                        if (!sim) return;
+                        const next = { ...sim.getFingerStates(), [key]: !up };
+                        sim.setCustomFingers(next, performance.now());
+                      }}
+                      title={`切換${label}指伸直／彎曲`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="hud-sim-combos" role="group" aria-label="攻擊連段姿勢">
+                {SIM_COMBO_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`hud-btn sm hud-sim-combo${simUi.comboLabel === preset.label ? ' is-on' : ''}`}
+                    style={{ '--seal': preset.color } as React.CSSProperties}
+                    onClick={() => playSimCombo(preset)}
+                    title={`自動擺出 ${preset.seals.map((s) => SEALS[s].kanji).join('＋')} 並划開施法`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
-          <video ref={videoRef} className="cam-video" playsInline muted />
-          <canvas ref={camCanvasRef} className="cam-overlay" />
+
+          <div
+            className={`ut-box hud-pip${simCamActive ? ' is-sim' : ''}`}
+            onPointerMove={
+              simCamActive
+                ? (e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    const nx = ((r.width - (e.clientX - r.left)) / Math.max(1, r.width) - 0.5) * 0.24;
+                    const ny = ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 0.24;
+                    simRef.current?.setPointerOffset(nx, ny);
+                  }
+                : undefined
+            }
+            onPointerLeave={simCamActive ? () => simRef.current?.setPointerOffset(0, 0) : undefined}
+          >
+            <span className="hud-pip-live">{simCamActive ? `● SIM ${hand.fps}FPS` : `● REC ${hand.fps}FPS`}</span>
+            {camReconnecting && !simCamActive && <span className="hud-pip-status">* 鏡頭重新連線中……</span>}
+            {hand.detectedSeal && (
+              <span className="hud-pip-seal" style={{ '--seal': ELEMENT_HEX[hand.detectedSeal] } as React.CSSProperties}>
+                {SEALS[hand.detectedSeal].kanji}
+              </span>
+            )}
+            <video
+              ref={videoRef}
+              className="cam-video"
+              playsInline
+              muted
+              style={{ display: simCamActive ? 'none' : undefined }}
+            />
+            <canvas ref={camCanvasRef} className="cam-overlay" />
+          </div>
         </div>
 
         {scene === 'battle' && <GameOverScreen {...phaseProps} />}
@@ -1578,6 +1871,8 @@ export default function App() {
                 reduceMotion={reduceMotion}
                 onToggleReduceMotion={toggleReduceMotion}
                 onToggleCam={toggleCamera}
+                simCamActive={simCamActive}
+                onToggleSimCam={toggleSimCamera}
                 onToggleMic={toggleMic}
                 onSimulateVoice={(intensity, pitchHz) => {
                   voiceEngineRef.current?.triggerSimulatedChant(intensity, pitchHz);

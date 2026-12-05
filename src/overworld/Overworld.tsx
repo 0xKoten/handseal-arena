@@ -176,7 +176,9 @@ export function Overworld({ characterId, playerName, initial, notice, reduceMoti
       runInteraction(target.interact());
       return;
     }
-    const it = examineTile(tileAt(Math.floor(px / TILE), Math.floor(py / TILE)), progress);
+    const ex = Math.floor(px / TILE);
+    const ey = Math.floor(py / TILE);
+    const it = examineTile(tileAt(ex, ey), progress, ex, ey);
     if (it) runInteraction(it);
   }, [objects, progress, runInteraction]);
 

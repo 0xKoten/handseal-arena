@@ -1004,18 +1004,98 @@ button.ut-cmd:focus-visible {
   color: var(--ut-yellow);
 }
 
-/* ---------- 右下：鏡頭子畫面 ---------- */
-.hud-pip {
+/* ---------- 右下：鏡頭子畫面與模擬鏡頭姿勢面板 ---------- */
+.hud-pip-stack {
   position: absolute;
   right: var(--safe-right);
   bottom: var(--safe-bottom);
   /* 盡量填滿戰鬥框右側的空間：1440 寬約 300px、1280 寬約 220px */
   width: clamp(196px, calc((100vw - var(--battle-w)) / 2 - var(--safe-right) - 16px), 340px);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  transform-origin: bottom right;
+  transform: scale(var(--ui-scale, 1));
+}
+
+.hud-pip {
+  position: relative;
+  width: 100%;
   aspect-ratio: 4 / 3;
   overflow: hidden;
   border-width: var(--b-sm);
-  transform-origin: bottom right;
-  transform: scale(var(--ui-scale, 1));
+}
+
+.hud-pip.is-sim {
+  background-color: #050a14;
+  background-image:
+    linear-gradient(rgba(91, 155, 255, 0.12) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(91, 155, 255, 0.12) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.hud-pip.is-sim .hud-pip-live {
+  color: var(--ut-green);
+}
+
+.hud-sim-panel {
+  padding: 8px;
+  border-width: var(--b-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hud-sim-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ut-yellow);
+}
+
+.hud-sim-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hud-sim-seals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.hud-sim-seal.is-on,
+.hud-sim-combo.is-on {
+  border-color: var(--seal, var(--ut-yellow));
+  color: var(--ut-yellow);
+}
+
+.hud-sim-combos {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.hud-sim-fingers {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.hud-sim-seals .hud-btn.sm,
+.hud-sim-fingers .hud-btn.sm,
+.hud-sim-combos .hud-btn.sm {
+  font-size: 12px;
+  padding: 3px 4px;
+  height: auto;
+  min-height: 24px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hud-pip-live {
@@ -1772,15 +1852,49 @@ input[type="range"] {
 .vs-overlay.exit .vs-right { animation: vsOutRight 0.36s steps(6) both; }
 
 .vs-art-wrap {
+  position: relative;
+  width: min(46%, 290px);
   height: 100%;
-  display: flex;
-  align-items: center;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.vs-art-wrap > * {
+  grid-area: 1 / 1;
+}
+
+.vs-fallback {
+  opacity: 1;
+  transition: opacity 0.15s steps(3);
+}
+
+.vs-art-wrap:has(.vs-3d-stage.is-ready) .vs-fallback {
+  opacity: 0;
+}
+
+.vs-3d-stage {
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity 0.18s steps(3);
+}
+
+.vs-3d-stage.is-ready {
+  opacity: 1;
+}
+
+.vs-3d-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
 }
 
 .vs-right .vs-art-wrap { order: 0; }
 
 .vs-boss-portrait {
-  width: min(48%, 280px);
+  width: min(92%, 250px);
   height: auto;
   flex: none;
 }
@@ -1819,6 +1933,36 @@ input[type="range"] {
 
 .vs-char-sub { color: var(--ut-dim); }
 .vs-char-quote { color: var(--ut-yellow); }
+
+.vs-boss-shout {
+  padding: 6px 10px;
+  background: #2b060c;
+  border: 3px solid var(--ut-red);
+  color: var(--ut-yellow);
+  font-size: 20px;
+  line-height: 1.25;
+  text-shadow: 2px 0 #000, -2px 0 #000, 0 2px #000, 0 -2px #000;
+  animation: vsShoutPulse 0.35s steps(2) infinite alternate;
+}
+
+.vs-boss-shout.stage-2 {
+  background: #5a0a14;
+  border-color: var(--ut-yellow);
+  color: #ffffff;
+  font-size: 22px;
+  animation: vsShoutShake 0.14s steps(2) infinite;
+}
+
+@keyframes vsShoutPulse {
+  from { transform: scale(1); }
+  to { transform: scale(1.03); }
+}
+
+@keyframes vsShoutShake {
+  0% { transform: translate(-2px, -1px) scale(1.04); }
+  50% { transform: translate(2px, 1px) scale(1.06); }
+  100% { transform: translate(-1px, 2px) scale(1.04); }
+}
 
 .vs-clash-badge {
   position: absolute;
@@ -2779,9 +2923,9 @@ input[type="range"] {
 }
 
 @media (max-width: 1100px) {
-  .hud-pip {
+  .hud-pip-stack {
     bottom: calc(var(--safe-bottom) + 250px);
-    width: 220px;
+    width: 240px;
   }
   .ut-gestures {
     display: none;
@@ -2810,7 +2954,7 @@ input[type="range"] {
   .hud-top-left,
   .hud-top-right,
   .hud-bottom-center,
-  .hud-pip,
+  .hud-pip-stack,
   .boss-bar {
     transform: none;
   }
@@ -2897,10 +3041,10 @@ input[type="range"] {
   .phase-story {
     line-height: 20px;
   }
-  .hud-pip {
+  .hud-pip-stack {
     right: var(--safe-right);
     bottom: calc(var(--safe-bottom) + 190px);
-    width: 136px;
+    width: 176px;
   }
   .gameover-title {
     font-size: 48px;
@@ -2939,8 +3083,16 @@ input[type="range"] {
     align-items: flex-start;
     text-align: left;
   }
+  .vs-art-wrap {
+    width: 38%;
+  }
   .vs-char-name {
     font-size: 24px;
+  }
+  .vs-boss-shout,
+  .vs-boss-shout.stage-2 {
+    font-size: 12px;
+    padding: 4px 6px;
   }
   .vs-clash-badge {
     top: calc(max(12px, env(safe-area-inset-top, 0px)) + 35%);

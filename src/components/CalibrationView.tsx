@@ -17,6 +17,8 @@ interface CalibrationViewProps {
   reduceMotion: boolean;
   onToggleReduceMotion: () => void;
   onToggleCam: () => void;
+  simCamActive: boolean;
+  onToggleSimCam: () => void;
   onToggleMic: () => void;
   onSimulateVoice: (intensity: number, pitchHz: number) => void;
 }
@@ -35,6 +37,8 @@ export function CalibrationView({
   reduceMotion,
   onToggleReduceMotion,
   onToggleCam,
+  simCamActive,
+  onToggleSimCam,
   onToggleMic,
   onSimulateVoice,
 }: CalibrationViewProps) {
@@ -50,11 +54,19 @@ export function CalibrationView({
         <div className="actions">
           <button
             type="button"
-            className={`btn ${hand.active ? 'active-toggle' : 'ghost'}`}
+            className={`btn ${hand.active && !simCamActive ? 'active-toggle' : 'ghost'}`}
             onClick={onToggleCam}
           >
             <Camera size={15} />
-            {hand.active ? '關閉鏡頭' : '啟用鏡頭'}
+            {hand.active && !simCamActive ? '關閉鏡頭' : '啟用鏡頭'}
+          </button>
+          <button
+            type="button"
+            className={`btn ${simCamActive ? 'active-toggle' : 'ghost'}`}
+            onClick={onToggleSimCam}
+          >
+            <Camera size={15} />
+            {simCamActive ? '關閉模擬鏡頭' : '模擬鏡頭'}
           </button>
           <button
             type="button"

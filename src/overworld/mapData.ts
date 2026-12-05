@@ -2,60 +2,60 @@ import type { CharacterId } from '../data/characters';
 import { CHARACTERS, getCharacter } from '../data/characters';
 
 /**
- * 地圖資料：雲林的那所學校（40×36 格，每格 16px）。
- * 校門口 → 中庭 → 評審會場（第一幕）/ 三年級教室 → 大禮堂（第二幕、最終幕）。
+ * 地圖資料：臺北市立內湖高工（56×36 格，每格 16px）。
+ * 校門口 → 中庭 → 評審會場（第一幕）/ 三年級教室 → 實習工廠與選手室 / 大禮堂（第二幕、最終幕）。
  */
 
 export const TILE = 16;
 
 // 圖例
 //   ' ' 虛空   # 牆頂   W 牆面   . 石磚   , 草地   = 木地板   c 紅地毯   s 舞台
-//   h 禮堂座椅   - 辦公室地磚   t 評審長桌   e 課桌   L 置物櫃 / 檔案櫃   u 盆栽
+//   h 禮堂座椅   - 室內地磚   t 評審長桌   e 課桌   S 焊接台   L 置物櫃 / 檔案櫃   u 盆栽
 //   T 樹   b 長椅   f 花圃   w 噴水池   B 公佈欄   V 販賣機   d 門口
 //   F 圍牆   g 門柱   n 告示牌   k 警衛室   r 馬路   H 樹籬
 export const MAP_ROWS: readonly string[] = [
-  '                                        ',
-  '        ########################        ',
-  '        #WWWWWWWWWWWWWWWWWWWWWW#        ',
-  '        #ssssssssssssssssssssss#        ',
-  '        #ssssssssssssssssssssss#        ',
-  '        #ssssssssssssssssssssss#        ',
-  '        #======================#        ',
-  '        #=hhhhhhhh=cc=hhhhhhhh=#        ',
-  '        #==========cc==========#        ',
-  '        #=hhhhhhhh=cc=hhhhhhhh=#        ',
-  '        #==========cc==========#        ',
-  '        #=hhhhhhhh=cc=hhhhhhhh=#        ',
-  '        #==========cc==========#        ',
-  '###################dd###################',
-  '#WWWWWWWW#WWWWWWWWWddWWWWWWWWW#WWWWWWWW#',
-  '#LL----LL#,BB,,,,,....,,,,,,V,#LL--LL--#',
-  '#--------#,,,,,,,,....,,,,,,,,#--------#',
-  '#-tttttt-#,T,,,,,......,,,,T,,#-ee-ee--#',
-  '#-tttttt-#,,,,bb,.wwww.,bb,,,,#--------#',
-  '#--------#,,,,,,,.wwww.,,,,,,,#-ee-ee--#',
-  '#--------#,,,,,,,......,,,,,,,#--------#',
-  '#--------d....................d--------#',
-  '#--------d....................d--------#',
-  '#-u----u-#,,,,,,,,....,,,,,,,,#-ee-ee--#',
-  '#--------#,T,,,,,,....,,,,,T,,#--------#',
-  '#--------#,,,fff,,....,,fff,,,#------u-#',
-  '##########,,,,,,,,....,,,,,,,,##########',
-  'WWWWWWWWWW,,,,,,,,....,,,,,,,,WWWWWWWWWW',
-  'FFFFFFFFFFFFFFFFg......gFFFFFFFFFFFFFFFF',
-  '...............n.........kk.............',
-  '.........................kk.............',
-  'rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr',
-  'rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr',
-  'rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr',
-  '........................................',
-  'HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH',
+  '                                                        ',
+  '        ########################                        ',
+  '        #WWWWWWWWWWWWWWWWWWWWWW#                        ',
+  '        #ssssssssssssssssssssss#                        ',
+  '        #ssssssssssssssssssssss#                        ',
+  '        #ssssssssssssssssssssss#                        ',
+  '        #======================#                        ',
+  '        #=hhhhhhhh=cc=hhhhhhhh=#                        ',
+  '        #==========cc==========#                        ',
+  '        #=hhhhhhhh=cc=hhhhhhhh=#                        ',
+  '        #==========cc==========#                        ',
+  '        #=hhhhhhhh=cc=hhhhhhhh=#                        ',
+  '        #==========cc==========#                        ',
+  '###################dd###################################',
+  '#WWWWWWWW#WWWWWWWWWddWWWWWWWWW#WWWWWWWW#WWWWWWWWWWWWWWW#',
+  '#LL----LL#,BB,,,,,....,,,,,,V,#LL--LL--#L-SS-------SS-L#',
+  '#--------#,,,,,,,,....,,,,,,,,#--------#---------------#',
+  '#-tttttt-#,T,,,,,......,,,,T,,#-ee-ee--#---------------#',
+  '#-tttttt-#,,,,bb,.wwww.,bb,,,,#--------#---------------#',
+  '#--------#,,,,,,,.wwww.,,,,,,,#-ee-ee--########dd#######',
+  '#--------#,,,,,,,......,,,,,,,#--------#WWWWWWWddWWWWWW#',
+  '#--------d....................d--------d---------------#',
+  '#--------d....................d--------d---------------#',
+  '#-u----u-#,,,,,,,,....,,,,,,,,#-ee-ee--#--SS-------SS--#',
+  '#--------#,T,,,,,,....,,,,,T,,#--------#---------------#',
+  '#--------#,,,fff,,....,,fff,,,#------u-#L-------------L#',
+  '##########,,,,,,,,....,,,,,,,,#################dd#######',
+  'WWWWWWWWWW,,,,,,,,....,,,,,,,,WWWWWWWWWWWWWWWWWddWWWWWWW',
+  'FFFFFFFFFFFFFFFFg......gFFFFFFFFFFFFFFFFFFFFFFF..FFFFFFF',
+  '...............n.........kk...................n.........',
+  '.........................kk.............................',
+  'rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr',
+  'rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr',
+  'rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr',
+  '........................................................',
+  'HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH',
 ];
 
 export const MAP_W = MAP_ROWS[0].length;
 export const MAP_H = MAP_ROWS.length;
 
-const SOLID = new Set([' ', '#', 'W', 'h', 't', 'e', 'L', 'u', 'T', 'b', 'f', 'w', 'B', 'V', 'F', 'g', 'n', 'k', 'H']);
+const SOLID = new Set([' ', '#', 'W', 'h', 't', 'e', 'S', 'L', 'u', 'T', 'b', 'f', 'w', 'B', 'V', 'F', 'g', 'n', 'k', 'H']);
 
 export function tileAt(tx: number, ty: number): string {
   if (ty < 0 || ty >= MAP_H || tx < 0 || tx >= MAP_W) return ' ';
@@ -70,6 +70,8 @@ export function isSolidTile(tx: number, ty: number): boolean {
 export function areaAt(tx: number, ty: number): string {
   if (ty <= 13 && tx >= 8 && tx <= 31) return '大禮堂';
   if (ty >= 28) return '校門口';
+  if (tx >= 40 && ty <= 19) return '實習工廠・選手室';
+  if (tx >= 40) return '實習工廠';
   if (tx <= 9) return '評審會場';
   if (tx >= 30) return '三年級教室';
   return '中庭';
@@ -100,7 +102,7 @@ const talk = (...texts: string[]): Interaction => ({ kind: 'talk', lines: texts.
 
 const allClear = (p: Progress) => p.cleared.every(Boolean);
 
-export type NpcPreset = 'guard' | 'dean' | 'teacher' | 'girl' | 'boy' | 'glasses';
+export type NpcPreset = 'guard' | 'dean' | 'teacher' | 'girl' | 'boy' | 'glasses' | 'junior' | 'instructor';
 
 /** 角色外觀：法師（由 3D 模型算出的像素圖）、首領、程式繪製的路人、貓、存檔點 */
 export type SpriteRef =
@@ -245,6 +247,45 @@ export function buildObjects(p: Progress): OwObject[] {
         : talk('* 這張桌子上刻著「再拔一獎」。', '* 不是我刻的喔。真的。'),
   });
 
+  // ---- 實習工廠與選手室 ----
+  list.push({
+    id: 'junior',
+    ...at(43.5, 16),
+    facing: 'up',
+    sprite: { type: 'npc', preset: 'junior' },
+    interact: () =>
+      allClear(p)
+        ? talk(
+            '* 剛才這塊電路板的焊點一次過關了！每個接腳都像小火山一樣漂亮！',
+            '* 看到王學長重新露出笑容，我也要朝下一屆全國技能競賽金牌前進！'
+          )
+        : talk(
+            '* 滋……（烙鐵碰上松香，冒出一縷白煙）',
+            '* 學長！啊不對，你是來幫忙的法師前輩吧？',
+            '* 我是王同學的學弟，正在這間選手室趕練雙面電路板焊接與除錯的題目。',
+            '* 以前王學長每天都陪我在這張焊接台練到很晚……他初選第一，市長獎怎麼會落選呢？',
+            '* 我一定會把題目練到零失誤，絕對不讓學長的努力白費！'
+          ),
+  });
+  list.push({
+    id: 'instructor',
+    ...at(50.5, 17),
+    facing: 'left',
+    sprite: { type: 'npc', preset: 'instructor' },
+    interact: () =>
+      allClear(p)
+        ? talk(
+            '* 評選程序終於公開透明了。看來我們在實習工廠裡熬過的所有夜晚，沒有白費。',
+            '* 以後有空常回來看看，選手室的焊接台隨時為你們留著。'
+          )
+        : talk(
+            '* 烙鐵拿穩、焊錫點準——控溫 350 度左右最穩定。',
+            '* 旁邊那位是王同學的學弟，最近一直在選手室練習電路板焊接的術科題目。',
+            '* 王同學是我們科裡最拚的選手，初選第一、績優保送卻落得這種結果……連我這指導老師都替他抱不平。',
+            '* 對了，面對暴走的風暴別硬扛：看到重擊前兆就握緊拳頭格擋，就像焊接前先做好防靜電保護一樣。'
+          ),
+  });
+
   // ---- 評審會場：第一幕 ----
   list.push({
     id: 'boss-0',
@@ -325,7 +366,7 @@ export function extraBlocked(p: Progress): Array<[number, number]> {
 }
 
 /** 地圖格子本身的調查文字 */
-export function examineTile(ch: string, p: Progress): Interaction | null {
+export function examineTile(ch: string, p: Progress, tx = 0, _ty = 0): Interaction | null {
   switch (ch) {
     case 'B':
       return allClear(p)
@@ -338,7 +379,17 @@ export function examineTile(ch: string, p: Progress): Interaction | null {
     case 'w':
       return talk('* 噴水池。水面映著你結印的雙手。');
     case 'n':
-      return talk('* 「畢業典禮 今日舉行」', '* 下面有人用紅筆寫了一行小字：「再拔一獎」。');
+      if (tx >= 40) {
+        return talk('* 「臺北市立內湖高工・實習工廠」', '* 內設電子／電機選手室。走廊盡頭傳來焊錫松香的味道。');
+      }
+      return talk('* 「內湖高工・畢業典禮 今日舉行」', '* 下面有人用紅筆寫了一行小字：「再拔一獎」。');
+    case 'S':
+      return allClear(p)
+        ? talk('* 專業焊接台。綠色防靜電墊上擺著剛測完波形的電路板。', '* 每一個焊點都飽滿發亮，示波器上是一條漂亮的直線。')
+        : talk(
+            '* 專業焊接台。綠色防靜電墊上放著一塊焊到一半的雙面電路板。',
+            '* 旁邊擺著 350°C 控溫烙鐵、吸錫器、電表與一疊寫滿紅字註解的術科試題本。'
+          );
     case 'k':
       return talk('* 警衛室。桌上攤著一本訪客登記簿。', '* 最後一行寫著：「申訴人，第 37 次來訪」。');
     case 't':
@@ -348,7 +399,9 @@ export function examineTile(ch: string, p: Progress): Interaction | null {
     case 'e':
       return talk('* 一張課桌。抽屜裡塞滿了考卷。');
     case 'L':
-      return talk('* 置物櫃。鎖著。');
+      return tx >= 40
+        ? talk('* 零件與工具櫃。貼著「電阻、電容、IC、松香焊錫、三用電表」的標籤。')
+        : talk('* 置物櫃。鎖著。');
     case 'h':
       return talk('* 禮堂的座椅。椅背上貼著畢業生的名字。');
     case 'T':
