@@ -38,7 +38,6 @@ import type {
   PublicRoomSummary,
   RoomPlayer,
   RoomState,
-  SealId,
   VoiceTelemetry,
 } from './types/game';
 
@@ -1298,12 +1297,7 @@ export default function App() {
             </div>
 
             {activeModal === 'grimoire' && (
-              <GrimoireView
-                onPracticeSeal={(seal) => {
-                  engine.queueSeal(seal);
-                  popScreen();
-                }}
-              />
+              <GrimoireView />
             )}
 
             {activeModal === 'lab' && (

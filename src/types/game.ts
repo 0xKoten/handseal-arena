@@ -1,7 +1,5 @@
 export type SealId = 'fire' | 'water' | 'thunder' | 'earth';
 
-export type NavTab = 'arena' | 'grimoire' | 'lab';
-
 export type CameraMode = 'first' | 'third';
 
 export type AimQuality = 'core' | 'body' | 'miss';
@@ -95,17 +93,6 @@ export interface LandmarkPoint {
   x: number;
   y: number;
   z: number;
-}
-
-export interface GazeTelemetry {
-  active: boolean;
-  detected: boolean;
-  x: number; // 0..1 normalized screen X (0 = left, 1 = right)
-  y: number; // 0..1 normalized screen Y (0 = top, 1 = bottom)
-  blinking: boolean;
-  calibrated: boolean;
-  leftIris: LandmarkPoint | null;
-  rightIris: LandmarkPoint | null;
 }
 
 export interface HandTelemetry {

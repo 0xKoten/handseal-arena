@@ -225,9 +225,6 @@ class SpellSynthEngine {
     utSfx.play('breakA', { throttleMs: 60 });
   }
 
-  /** 完美格擋：音效由 useBattleSfx 的 block 在命中瞬間播放，這裡不重複 */
-  playParry() {}
-
   /** 首領瞬移 */
   playBossBlink() {
     utSfx.play('vanish', { rate: 1.35, throttleMs: 300 });
@@ -237,11 +234,6 @@ class SpellSynthEngine {
   playBossAttack(heavy: boolean) {
     if (heavy) utSfx.play('screenshake');
     else utSfx.play('hit');
-  }
-
-  /** 校準完成等小型成功提示（擊敗首領的音效由 useBattleSfx 播放） */
-  playVictory() {
-    utSfx.play('levelup', { volume: 0.6 });
   }
 }
 

@@ -811,10 +811,6 @@ export function Arena3D({
     container.addEventListener('pointermove', onPointerMove);
 
     const aimSmooth = { x: 0.5, y: 0.44 };
-    const raycaster = new THREE.Raycaster();
-    const aimPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 5.4); // plane z = -5.4
-    const aimWorldHit = new THREE.Vector3(0, 3.15, -5.4);
-    const ndcVec = new THREE.Vector2();
 
     const projVec = new THREE.Vector3();
     const projectToHud = (worldPt: THREE.Vector3, w: number, h: number) => {
@@ -1903,7 +1899,7 @@ export function Arena3D({
           sp.rotation.y += dt * 3;
         });
 
-        vfx.projectileTrail(entry.element, entry.group.position, entry.dir, dt, {
+        vfx.projectileTrail(entry.element, entry.group.position, entry.dir, {
           ult: isUlt,
           fromBoss,
           color: entry.color,

@@ -36,7 +36,6 @@ export class VoiceChantEngine {
   private lastShoutMs = 0;
   private peakRms = 0;
   private simImpulse = 0;
-  private simPitchHz = 240;
 
   private callbacks: VoiceCallbacks;
   private telemetry: VoiceTelemetry;
@@ -71,10 +70,6 @@ export class VoiceChantEngine {
     this.shoutThreshold = Math.max(0.04, Math.min(0.45, threshold));
   }
 
-  setCallbacks(callbacks: VoiceCallbacks) {
-    this.callbacks = callbacks;
-  }
-
   getTelemetry(): VoiceTelemetry {
     return this.telemetry;
   }
@@ -85,7 +80,6 @@ export class VoiceChantEngine {
    */
   triggerSimulatedChant(intensity = 0.72, pitchHz = 260) {
     this.simImpulse = Math.min(1, Math.max(0.35, intensity));
-    this.simPitchHz = pitchHz;
     const mult = this.computePowerMultiplier(this.simImpulse * 0.42);
     const zone = this.classifyPitch(pitchHz);
     this.telemetry = {

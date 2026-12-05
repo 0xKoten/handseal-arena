@@ -402,9 +402,6 @@ export class VfxSystem {
     scene.add(this.group);
   }
 
-  get aliveCount() {
-    return this.count;
-  }
 
   /** 告知粒子 shader 目前渲染緩衝區高度（像素化解析度） */
   setPixelHeight(px: number) {
@@ -885,7 +882,7 @@ export class VfxSystem {
   }
 
   /** 投射物拖尾（每幀呼叫） */
-  projectileTrail(element: VfxElement, pos: THREE.Vector3, dir: THREE.Vector3, dt: number, opts: { ult?: boolean; fromBoss?: boolean; color?: THREE.Color; time: number }) {
+  projectileTrail(element: VfxElement, pos: THREE.Vector3, dir: THREE.Vector3, opts: { ult?: boolean; fromBoss?: boolean; color?: THREE.Color; time: number }) {
     const q = this.quality;
     const s = opts.ult ? 1.5 : 1;
     if (opts.fromBoss) {

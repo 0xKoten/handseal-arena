@@ -3,10 +3,6 @@ import { ElementIcon, HandGestureIcon, ReleaseGestureIcon } from './GestureGuide
 import { ELEMENT_HEX } from '../three/vfx';
 import type { SealId } from '../types/game';
 
-interface GrimoireViewProps {
-  onPracticeSeal: (seal: SealId) => void;
-}
-
 function SealBadge({ sealId }: { sealId: SealId }) {
   const s = SEALS[sealId];
   return (
@@ -20,7 +16,7 @@ function SealBadge({ sealId }: { sealId: SealId }) {
   );
 }
 
-export function GrimoireView({ onPracticeSeal }: GrimoireViewProps) {
+export function GrimoireView() {
   return (
     <div className="grid">
       <section className="span-12">

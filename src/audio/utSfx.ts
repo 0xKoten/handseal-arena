@@ -127,10 +127,6 @@ class UndertaleSfx {
     if (this.master && this.ctx) this.master.gain.setTargetAtTime(muted ? 0 : 0.9, this.ctx.currentTime, 0.02);
   }
 
-  isMuted() {
-    return this.muted;
-  }
-
   /** 給背景音樂用的輸出端（與音效共用 AudioContext 與 master） */
   output(): { ctx: AudioContext; dest: AudioNode } | null {
     const ctx = this.ensureCtx();

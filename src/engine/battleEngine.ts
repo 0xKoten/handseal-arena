@@ -517,12 +517,6 @@ export class BattleEngine {
     this.emit(true);
   }
 
-  clearQueue() {
-    if (this.state.sealQueue.length === 0) return;
-    this.state.sealQueue = [];
-    this.emit(true);
-  }
-
   /** Apply a seal-break match from local player OR a remote co-op teammate */
   private tryMatchSealBreak(seal: SealId, actorLabel?: string) {
     if (
@@ -654,32 +648,6 @@ export class BattleEngine {
     this.state.playerMana = Math.max(0, this.state.playerMana - recipe.manaCost);
     this.state.sealQueue = [];
     this.executeRecipe(recipe, voiceMult, pitchZone, keyword, false, aim);
-    return true;
-  }
-
-  castUltimate(voiceMult = 1.45): boolean {
-    if (this.state.phase !== 'fighting') return false;
-    if (this.state.sealQueue.length < REQUIRED_SEALS_TO_CAST) {
-      this.spawnFloat(
-        0.24,
-        0.36,
-        `請先結滿 ${REQUIRED_SEALS_TO_CAST} 印`,
-        '#f5c451',
-        1.02,
-        `目前 ${this.state.sealQueue.length}/${REQUIRED_SEALS_TO_CAST} 印`
-      );
-      this.emit(true);
-      return false;
-    }
-    if (this.state.ultGauge < 100) {
-      this.spawnFloat(0.24, 0.36, `奧義充能 ${Math.round(this.state.ultGauge)}%`, '#5b9bff', 1.0);
-      this.emit(true);
-      return false;
-    }
-    this.state.ultGauge = 0;
-    this.state.sealQueue = [];
-    this.visual.ultBeam = 1.0;
-    this.executeRecipe(SPELL_RECIPES[0], Math.max(1.45, voiceMult), 'high', '結印奧義', true);
     return true;
   }
 
@@ -1002,7 +970,6 @@ export class BattleEngine {
       this.visual.parryFlash = 1.0;
       this.visual.shake = 0.5;
       this.state.bossOpeningSec = 3.0;
-      spellSynth.playParry();
       this.spawnFloat(0.26, 0.34, 'PERFECT PARRY!', '#3fc07a', 1.3, `反彈 ${reflectDmg} 傷害 · +24 MP`);
       this.spawnFloat(0.74, 0.42, `-${reflectDmg}`, '#3fc07a', 1.2);
       this.addLog('PARRY', `完美格擋「${intentName}」，反彈 ${reflectDmg} 傷害並回復魔力！`, 'positive');
