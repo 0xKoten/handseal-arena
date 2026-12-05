@@ -5,6 +5,7 @@ import { VoiceChantEngine } from './audio/voiceEngine';
 import { spellSynth } from './audio/spellSynth';
 import { utSfx } from './audio/utSfx';
 import { useBattleSfx } from './audio/useBattleSfx';
+import { useBattleMusic } from './audio/useBattleMusic';
 import { MultiplayerClient } from './net/multiplayer';
 import { useScreenStack } from './ui/useScreenStack';
 import {
@@ -139,6 +140,23 @@ export default function App() {
   const [uiScale, setUiScale] = useState<UiScaleOption>(readSavedUiScale);
   const [reduceMotion, setReduceMotion] = useState<boolean>(readSavedReduceMotion);
   const [muted, setMuted] = useState(false);
+  // 戰鬥配樂開關（記住選擇）
+  const [musicOn, setMusicOn] = useState(() => {
+    try {
+      return localStorage.getItem('handseal-music') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const toggleMusic = () => {
+    const next = !musicOn;
+    setMusicOn(next);
+    try {
+      localStorage.setItem('handseal-music', next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  };
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [holdMs, setHoldMs] = useState(240);
   const [shoutThreshold, setShoutThreshold] = useState(0.12);
@@ -282,6 +300,8 @@ export default function App() {
       setScene('battle');
     }
   }, [battle.phase, room]);
+
+  useBattleMusic(battle, { active: scene === 'battle' && !prologueOpen, enabled: musicOn });
 
   const cineShotRef = useRef<CinematicShot>('none');
   const [cinematic, setCinematic] = useState<{ key: number; bossIndex: number } | null>(null);
@@ -453,7 +473,12 @@ export default function App() {
         } else if (cmd.command === 'set_hp_scale' && cmd.hpScale) {
           eng.setHpScale(cmd.hpScale);
         } else if (cmd.command === 'boss_attack' && cmd.damage) {
-          eng.receiveBossAttack(cmd.damage, cmd.intentName || '首領攻擊', Boolean(cmd.heavy));
+          eng.receiveBossAttack(cmd.damage, cmd.intentName || '首領攻擊', Boolean(cmd.heavy), {
+            style: cmd.style,
+            quiet: cmd.quiet,
+            voice: cmd.voice,
+            lock: cmd.lockSeal && cmd.lockSec ? { seal: cmd.lockSeal, sec: cmd.lockSec } : undefined,
+          });
         }
       },
       onCoopSpell: (ev) => engineRef.current?.applyRemoteTeammateSpell(ev),
@@ -478,9 +503,19 @@ export default function App() {
       onLocalSealQueued: (seal) => {
         if (room && isGuest) mpRef.current?.sendCoopSealBreak(seal);
       },
-      onHostBossAttack: (damage, intentName, heavy) => {
+      onHostBossAttack: (damage, intentName, heavy, opts) => {
         if (room && isHost) {
-          mpRef.current?.sendHostCommand({ command: 'boss_attack', damage, intentName, heavy });
+          mpRef.current?.sendHostCommand({
+            command: 'boss_attack',
+            damage,
+            intentName,
+            heavy,
+            style: opts.style,
+            quiet: opts.quiet,
+            voice: opts.voice,
+            lockSeal: opts.lock?.seal,
+            lockSec: opts.lock?.sec,
+          });
         }
       },
     });
@@ -1284,6 +1319,13 @@ export default function App() {
                 </span>
                 <span>音效</span>
                 <em>{muted ? 'OFF' : 'ON'}</em>
+              </button>
+              <button type="button" role="menuitem" className="hud-menu-item" onClick={toggleMusic}>
+                <span className="ut-menu-heart" aria-hidden="true">
+                  <HeartIcon size={14} />
+                </span>
+                <span>戰鬥音樂</span>
+                <em>{musicOn ? 'ON' : 'OFF'}</em>
               </button>
               <button type="button" role="menuitem" className="hud-menu-item" onClick={() => replaceTopScreen('grimoire')}>
                 <span className="ut-menu-heart" aria-hidden="true">

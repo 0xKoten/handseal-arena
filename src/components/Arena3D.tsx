@@ -59,6 +59,25 @@ interface Arena3DProps {
 // Semicircle positions for up to 3 remote co-op teammates flanking the local player at (0, 0, 5.2)
 // 本機玩家站在左前方（畫面左下，不會被底部戰鬥框擋住）；隊友依序排在右前、左右兩翼
 const LOCAL_SPOT: [number, number] = [-4.2, 3.6];
+/** 首領頭上預警框的字 */
+const KIND_GLYPH: Partial<Record<string, string>> = {
+  attack: '擊',
+  heavy: '!',
+  seal_break: '印',
+  barrier: '盾',
+  combo: '連',
+  rain: '雨',
+  dash: '衝',
+  lock: '封',
+};
+const KIND_LABEL: Partial<Record<string, string>> = {
+  attack: '攻擊',
+  heavy: '重擊',
+  combo: '連擊',
+  rain: '落雨',
+  dash: '衝刺',
+  lock: '封印',
+};
 /** 隊友相對本機法師站位的倍率 / 前後位移（x 乘上本機 x、z 加上位移） */
 const MATE_OFFSETS: Array<[number, number]> = [
   [-0.95, -4.4],
@@ -531,8 +550,12 @@ export function Arena3D({
     const avatarHit = new THREE.Vector3();
     const avatarNdc = new THREE.Vector2();
     let nextAvatarSpotAt = 0;
+    /** 首領台詞泡泡的上緣界線：不要鑽到頂部的首領血條底下 */
+    let hudTopSafe = 150;
     const computeAvatarSpot = () => {
       const host = container.getBoundingClientRect();
+      const bar = document.querySelector('.boss-bar')?.getBoundingClientRect();
+      hudTopSafe = bar && bar.height > 0 ? Math.round(bar.bottom - host.top + 12) : 150;
       const w = host.width;
       const h = host.height;
       if (w < 10 || h < 10) return;
@@ -1250,13 +1273,16 @@ export function Arena3D({
 
       const isStaggered = snap.bossStaggerSec > 0;
       const isAttackBurst = snap.phase === 'fighting' && !isStaggered && !isIntroActive && vis.bossAttackAnimSec > 0;
+      const isDashing =
+        snap.phase === 'fighting' && !isStaggered && !isIntroActive && snap.intent.kind === 'dash' && snap.intent.remainingSec < 1.1;
       const attackElapsed = isAttackBurst ? Math.max(0, vis.bossAttackAnimDuration - vis.bossAttackAnimSec) : 0;
       const isAttackWindup =
         snap.phase === 'fighting' &&
         !isStaggered &&
         !isIntroActive &&
         !isAttackBurst &&
-        (snap.intent.kind === 'attack' || snap.intent.kind === 'heavy' || snap.intent.kind === 'barrier') &&
+        snap.intent.kind !== 'seal_break' &&
+        snap.intent.kind !== 'dash' &&
         snap.intent.remainingSec <= 1.75;
       const isAwardMotion = isIntroActive || isAttackWindup || isAttackBurst;
 
@@ -1351,6 +1377,10 @@ export function Arena3D({
           bossTarget.set(0, 0, -4.6);
         } else if (isStaggered) {
           bossTarget.set(bossPos.x, 0, bossPos.z);
+        } else if (isDashing) {
+          // 衝刺：最後 1.1 秒直直衝向玩家
+          bossTarget.set(localMagePos.x * 0.45, 0, Math.min(1.2, localMagePos.z - 2.6));
+          if (Math.floor(vis.time * 20) % 2 === 0) vfx.afterimage(bossPos, bossHeadY, tmpColor.set(boss.accent));
         } else if (isAttackWindup || isAttackBurst) {
           bossTarget.copy(bossPos);
         } else if (snap.phase === 'fighting' && bossBlinkPhase <= 0) {
@@ -1373,7 +1403,8 @@ export function Arena3D({
         const dy = bossTarget.y - bossPos.y;
         const dz = bossTarget.z - bossPos.z;
         const distXZ = Math.hypot(dx, dz);
-        const maxSpeed = (snap.bossIndex === 1 ? 5.2 : snap.bossIndex === 2 ? 4.8 : 4.3) * (snap.bossEnraged ? 1.2 : 1.0);
+        const maxSpeed =
+          (snap.bossIndex === 1 ? 5.2 : snap.bossIndex === 2 ? 4.8 : 4.3) * (snap.bossEnraged ? 1.2 : 1.0) * (isDashing ? 2.4 : 1);
 
         let desiredVx = 0;
         let desiredVy = 0;
@@ -1965,7 +1996,14 @@ export function Arena3D({
         let syPos = handsAnchor.position.y;
         let szPos = handsAnchor.position.z;
 
-        if (fromBoss) {
+        if (proj.fromSky) {
+          // 從天而降：在玩家附近隨機的高空落下
+          const spread = ((proj.id * 37) % 100) / 100 - 0.5;
+          const spread2 = ((proj.id * 61) % 100) / 100 - 0.5;
+          sxPos = handsAnchor.position.x + spread * 3.2;
+          syPos = 9.5;
+          szPos = handsAnchor.position.z - 1.2 + spread2 * 1.6;
+        } else if (fromBoss) {
           sxPos = bossPos.x;
           syPos = bossPos.y + bossCoreY;
           szPos = bossPos.z + 0.8;
@@ -1981,7 +2019,7 @@ export function Arena3D({
         const txPos = fromBoss ? 0 : proj.targetX !== undefined ? proj.targetX : bossPos.x;
         const tyPos = fromBoss ? 1.9 : proj.targetY !== undefined ? proj.targetY : bossPos.y + bossCoreY;
         const tzPos = fromBoss ? handsAnchor.position.z - 0.4 : proj.targetZ !== undefined ? proj.targetZ : bossPos.z;
-        const arcY = Math.sin(t * Math.PI) * (fromBoss ? 1.4 : 1.05);
+        const arcY = proj.fromSky ? 0 : Math.sin(t * Math.PI) * (fromBoss ? 1.4 : 1.05);
         const curveX = fromBoss || proj.fromSlot !== undefined ? 0 : Math.sin(t * Math.PI) * (proj.id % 2 === 0 ? 0.55 : -0.55);
 
         tmpVec2.copy(entry.group.position);
@@ -2128,7 +2166,7 @@ export function Arena3D({
         const bh = size + pad * 2 - 4;
         let bx = side === 'right' ? anchorX + 26 : anchorX - 26 - bw;
         bx = Math.max(12, Math.min(wCss - bw - 12, bx));
-        const by = Math.max(150, Math.min(hCss - 320, anchorY - bh / 2));
+        const by = Math.max(hudTopSafe, Math.min(hCss - 320, anchorY - bh / 2));
         hudCtx.fillStyle = '#ffffff';
         hudCtx.fillRect(Math.round(bx), Math.round(by), Math.round(bw), Math.round(bh));
         // 尾巴：階梯狀像素三角
@@ -2155,17 +2193,19 @@ export function Arena3D({
           const ratio = isStaggered
             ? Math.max(0, Math.min(1, snap.bossStaggerSec / 4.8))
             : 1 - Math.max(0, Math.min(1, remaining / Math.max(0.1, snap.intent.durationSec)));
-          const urgent = !isStaggered && remaining <= 1.6 && (kind === 'attack' || kind === 'heavy');
+          const urgent = !isStaggered && remaining <= 1.6 && kind !== 'seal_break' && kind !== 'barrier';
           const col = isStaggered
             ? '#3fb2ff'
             : kind === 'heavy'
               ? '#ff2a2a'
               : kind === 'seal_break'
                 ? '#ffe11a'
-                : kind === 'barrier'
+                : kind === 'barrier' || kind === 'lock'
                   ? '#3fb2ff'
-                  : '#ffffff';
-          const glyph = isStaggered ? '破' : kind === 'heavy' ? '!' : kind === 'seal_break' ? '印' : kind === 'barrier' ? '盾' : '擊';
+                  : kind === 'dash' || kind === 'combo'
+                    ? '#ff7f27'
+                    : '#ffffff';
+          const glyph = isStaggered ? '破' : (KIND_GLYPH[kind] ?? '擊');
           const cx = Math.round(Math.max(30, Math.min(wCss - 30, headPt.x)));
           const cy = Math.round(Math.max(wCss <= 760 ? 230 : 190, headPt.y));
           const showGlyph = !urgent || blink;
@@ -2178,8 +2218,8 @@ export function Arena3D({
             hudCtx.fillStyle = i < filled ? col : '#333333';
             hudCtx.fillRect(cx - 24 + i * 6, cy + 24, 4, 6);
           }
-          if (urgent || kind === 'heavy' || isStaggered) {
-            const label = isStaggered ? `破防 ${snap.bossStaggerSec.toFixed(1)}s` : `${kind === 'heavy' ? '重擊' : '攻擊'} ${remaining.toFixed(1)}s`;
+          if (urgent || kind === 'heavy' || kind === 'dash' || isStaggered) {
+            const label = isStaggered ? `破防 ${snap.bossStaggerSec.toFixed(1)}s` : `${KIND_LABEL[kind] ?? '攻擊'} ${remaining.toFixed(1)}s`;
             pixelText(label, cx, cy + 46, 12, col);
           }
         }
@@ -2187,17 +2227,17 @@ export function Arena3D({
 
       // 首領台詞泡泡：「校方欺我太甚……」/「再拔一獎！」
       const showIntroShout = isIntroActive && introElapsed >= 1.52 && introElapsed <= 3.68;
-      const showAttackShout = isAttackBurst && attackElapsed >= 0.04 && attackElapsed <= 1.22;
+      const showAttackShout = !isIntroActive && vis.time < vis.bossLineUntil && Boolean(vis.bossLineText);
       const mouthPt = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossHeadY - 0.35, bossPos.z), wCss, hCss);
       if (mouthPt.visible) {
         const side: 'left' | 'right' = mouthPt.x > wCss * 0.62 ? 'left' : 'right';
         if (showIntroShout || showAttackShout) {
-          const big = showIntroShout ? '再拔一獎！！' : '再拔一獎！';
+          const big = showIntroShout ? '再拔一獎！！' : vis.bossLineText;
           // 震動感：每 2 幀位移 1px
           const jx = Math.floor(vis.time * 30) % 2;
-          speechBubble(big, mouthPt.x + jx, mouthPt.y, 36, side);
+          speechBubble(big, mouthPt.x + jx, mouthPt.y, big.length > 7 ? 24 : 36, side);
           if (showAttackShout && vis.bossAttackName) {
-            const by = Math.max(150, Math.min(hCss - 320, mouthPt.y - 31)) + 66;
+            const by = Math.max(hudTopSafe, Math.min(hCss - 320, mouthPt.y - 31)) + 66;
             const lx = side === 'right' ? Math.min(wCss - 160, mouthPt.x + 26) : Math.max(12, mouthPt.x - 26 - 200);
             hudCtx.textAlign = 'left';
             pixelText(`* ${vis.bossAttackName}`, lx, by, 24, '#ffe11a');

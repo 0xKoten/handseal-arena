@@ -17,6 +17,11 @@ export interface MultiplayerCallbacks {
     damage?: number;
     intentName?: string;
     heavy?: boolean;
+    style?: 'normal' | 'combo' | 'rain';
+    quiet?: boolean;
+    voice?: string;
+    lockSeal?: SealId;
+    lockSec?: number;
   }) => void;
   onCoopSpell: (ev: CoopSpellEvent) => void;
   onCoopSealBreak: (seal: SealId, fromName: string) => void;
@@ -65,6 +70,11 @@ export class MultiplayerClient {
         damage: typeof msg.damage === 'number' ? msg.damage : undefined,
         intentName: typeof msg.intentName === 'string' ? msg.intentName : undefined,
         heavy: Boolean(msg.heavy),
+        style: msg.style === 'combo' || msg.style === 'rain' || msg.style === 'normal' ? msg.style : undefined,
+        quiet: msg.quiet === true,
+        voice: typeof msg.voice === 'string' ? msg.voice : undefined,
+        lockSeal: ['fire', 'water', 'thunder', 'earth'].includes(String(msg.lockSeal)) ? (msg.lockSeal as SealId) : undefined,
+        lockSec: typeof msg.lockSec === 'number' ? msg.lockSec : undefined,
       });
     } else if (msg.type === 'coop_spell') {
       this.callbacks.onCoopSpell(msg as unknown as CoopSpellEvent);
@@ -270,6 +280,11 @@ export class MultiplayerClient {
     damage?: number;
     intentName?: string;
     heavy?: boolean;
+    style?: 'normal' | 'combo' | 'rain';
+    quiet?: boolean;
+    voice?: string;
+    lockSeal?: SealId;
+    lockSec?: number;
   }) {
     this.send({ type: 'host_command', ...payload });
   }

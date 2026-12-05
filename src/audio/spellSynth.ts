@@ -1,6 +1,8 @@
 import type { SealId, SpellRecipe } from '../types/game';
 import { SEALS } from '../data/grimoire';
 import { utSfx } from './utSfx';
+import { battleMusic } from './chiptune';
+import { BOSS_VOICE } from '../data/bossVoice';
 
 class SpellSynthEngine {
   private ctx: AudioContext | null = null;
@@ -96,6 +98,8 @@ class SpellSynthEngine {
     if (this.muted || typeof window === 'undefined') return;
     this.stopAwardCelebration();
 
+    // 喊話時把戰鬥配樂壓低，台詞才聽得清楚
+    battleMusic.duck(mode === 'intro' ? 3.8 : 1.4, 0.32);
     const offsetSec = mode === 'intro' ? 0 : 2.5;
     const durationSec = mode === 'intro' ? 3.85 : 1.32;
     const rate = mode === 'intro' ? 1.0 : 1.05;
@@ -159,6 +163,66 @@ class SpellSynthEngine {
     } catch {
       // ignore fallback errors
     }
+  }
+
+  private lineBuffers = new Map<string, Promise<AudioBuffer | null>>();
+
+  private loadVoiceBuffer(ctx: AudioContext, url: string): Promise<AudioBuffer | null> {
+    let p = this.lineBuffers.get(url);
+    if (!p) {
+      p = fetch(url)
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((buf) => (buf ? ctx.decodeAudioData(buf) : null))
+        .catch(() => null);
+      this.lineBuffers.set(url, p);
+    }
+    return p;
+  }
+
+  /** 先下載、解碼本幕會用到的首領語音，出招時才不會延遲 */
+  preloadBossLines(ids: Array<string | undefined>) {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    for (const id of ids) {
+      const line = id ? BOSS_VOICE[id] : undefined;
+      if (line) void this.loadVoiceBuffer(ctx, line.url);
+    }
+  }
+
+  /** 首領出招語音（不同招式講不同的話）；找不到就退回「再拔一獎」 */
+  playBossLine(id: string) {
+    const line = BOSS_VOICE[id];
+    if (!line) {
+      this.playAwardCelebration('attack');
+      return;
+    }
+    if (this.muted || typeof window === 'undefined') return;
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    const rate = line.rate ?? 1;
+    battleMusic.duck(line.duration / rate + 0.2, 0.32);
+    void this.loadVoiceBuffer(ctx, line.url).then((buf) => {
+      if (!buf || this.muted) return;
+      this.stopAwardCelebration();
+      if (ctx.state === 'suspended') void ctx.resume();
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = rate;
+      const gain = ctx.createGain();
+      const vol = line.volume ?? 0.9;
+      const now = ctx.currentTime;
+      const real = line.duration / rate;
+      gain.gain.setValueAtTime(vol, now);
+      gain.gain.setValueAtTime(vol, now + Math.max(0.05, real - 0.1));
+      gain.gain.linearRampToValueAtTime(0.0001, now + real);
+      src.connect(gain).connect(ctx.destination);
+      this.activeAwardSource = src;
+      src.onended = () => {
+        if (this.activeAwardSource === src) this.activeAwardSource = null;
+      };
+      const offset = Math.min(line.offset ?? 0, Math.max(0, buf.duration - 0.05));
+      src.start(0, offset, Math.min(line.duration, buf.duration - offset));
+    });
   }
 
   setTtsEnabled(enabled: boolean) {

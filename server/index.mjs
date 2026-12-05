@@ -227,7 +227,13 @@ function handleClientMessage(client, msg) {
       damage: msg.damage,
       intentName: msg.intentName,
       heavy: msg.heavy,
-    });
+      // 招式細節（連擊段數、落雨、語音、封印）；只轉合法值
+      style: ['normal', 'combo', 'rain'].includes(msg.style) ? msg.style : undefined,
+      quiet: msg.quiet === true || undefined,
+      voice: typeof msg.voice === 'string' ? msg.voice.slice(0, 24) : undefined,
+      lockSeal: ['fire', 'water', 'thunder', 'earth'].includes(msg.lockSeal) ? msg.lockSeal : undefined,
+      lockSec: typeof msg.lockSec === 'number' ? Math.max(0, Math.min(10, msg.lockSec)) : undefined,
+    }, clientId); // 不要再送回房主自己：房主本地已經套用過（以前會重複扣血、重複開局）
     return;
   }
 

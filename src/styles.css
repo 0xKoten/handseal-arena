@@ -2641,6 +2641,23 @@ input[type="range"] {
   text-align: right;
 }
 
+/* ---------- 首領封印 ---------- */
+.ut-gesture.is-locked {
+  opacity: 0.4;
+  filter: grayscale(1);
+  outline: 2px dashed var(--ut-blue);
+  outline-offset: -2px;
+}
+
+.ut-gesture.is-locked span {
+  color: var(--ut-blue);
+}
+
+.boss-chip.locked {
+  border-color: var(--ut-blue);
+  color: var(--ut-blue);
+}
+
 /* ---------- 動畫（全部 steps 階梯） ---------- */
 @keyframes utBlink {
   0%, 49% { opacity: 1; }

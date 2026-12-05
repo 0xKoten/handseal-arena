@@ -1,10 +1,13 @@
+import { BOSS_MOVES, pickBossMove } from '../data/bossMoves';
 import { BOSSES, REQUIRED_SEALS_TO_CAST, SEALS, SPELL_RECIPES, resolveSpell } from '../data/grimoire';
 import { spellSynth } from '../audio/spellSynth';
+import { BOSS_VOICE } from '../data/bossVoice';
 import type {
   AimState,
   ArenaParticle,
   BattleSnapshot,
   BossIntent,
+  BossIntentKind,
   CombatLogEntry,
   CoopSpellEvent,
   FloatingNumber,
@@ -31,6 +34,9 @@ export interface ArenaVisualState {
   bossAttackAnimDuration: number;
   bossAttackHeavy: boolean;
   bossAttackName: string;
+  /** 首領台詞泡泡：顯示的字與顯示到何時（visual.time） */
+  bossLineText: string;
+  bossLineUntil: number;
   bossAttackTriggerId: number;
   /** 首領閃避事件（Arena3D 依此播放側閃動畫） */
   bossDodgeTriggerId: number;
@@ -38,6 +44,16 @@ export interface ArenaVisualState {
   projectiles: SpellProjectile[];
   particles: ArenaParticle[];
   floats: FloatingNumber[];
+}
+
+/** 首領一次命中的附加資訊（多人連線時原樣轉給隊友） */
+export interface BossHitOpts {
+  /** normal 一般、combo 連擊、rain 從天而降 */
+  style?: 'normal' | 'combo' | 'rain';
+  /** 連擊的第 2 下之後：不重複喊話 / 出招動畫 */
+  quiet?: boolean;
+  voice?: string;
+  lock?: { seal: SealId; sec: number };
 }
 
 export interface BattleEngineHooks {
@@ -54,7 +70,7 @@ export interface BattleEngineHooks {
     shieldAll: number;
   }) => void;
   onLocalSealQueued?: (seal: SealId) => void;
-  onHostBossAttack?: (damage: number, intentName: string, heavy: boolean) => void;
+  onHostBossAttack?: (damage: number, intentName: string, heavy: boolean, opts: BossHitOpts) => void;
 }
 
 export class BattleEngine {
@@ -89,6 +105,8 @@ export class BattleEngine {
       bossAttackAnimDuration: 1.35,
       bossAttackHeavy: false,
       bossAttackName: '',
+      bossLineText: '',
+      bossLineUntil: 0,
       bossAttackTriggerId: 0,
       bossDodgeTriggerId: 0,
       bossDodgeDir: 1,
@@ -173,6 +191,7 @@ export class BattleEngine {
         },
       ],
       playerDown: false,
+      sealLock: null,
     };
   }
 
@@ -240,157 +259,38 @@ export class BattleEngine {
     return { ...it, durationSec: dur, remainingSec: dur };
   }
 
+  private lastMoveKind: BossIntentKind | null = null;
+
+  /** 依本幕招式表挑下一招（開場第一招固定是一般攻擊，方便玩家看懂節奏） */
   private rollIntentBase(bossIndex: number, step: number): BossIntent {
     const id = `intent_${bossIndex}_${step}_${this.nextId++}`;
     const rageMult = this.state?.bossEnraged ? 1.25 : 1.0;
-
-    if (bossIndex === 0) {
-      const mod = step % 4;
-      if (mod === 0) {
-        return {
-          id,
-          kind: 'attack',
-          nameZh: '無記名黑箱審判',
-          damage: Math.round(44 * rageMult),
-          durationSec: 3.9,
-          remainingSec: 3.9,
-          counterHint: '攻擊前 1.35 秒內握拳【盾印】觸發完美反彈！',
-        };
+    const pool = BOSS_MOVES[bossIndex] ?? BOSS_MOVES[0];
+    const move = step === 0 ? pool.find((m) => m.kind === 'attack') ?? pool[0] : pickBossMove(bossIndex, this.lastMoveKind);
+    this.lastMoveKind = move.kind;
+    let requiredSeals: SealId[] | undefined;
+    if (move.kind === 'seal_break') {
+      if (move.seals === 'cycle4') {
+        const cyc: SealId[] = ['fire', 'water', 'thunder', 'earth'];
+        requiredSeals = [0, 1, 2, 3].map((k) => cyc[(step + k) % cyc.length]);
+      } else {
+        requiredSeals = [...(move.seals ?? ['fire', 'water', 'thunder'])];
       }
-      if (mod === 1) {
-        return {
-          id,
-          kind: 'heavy',
-          nameZh: '三個月已讀不回（重擊）',
-          damage: Math.round(78 * rageMult),
-          durationSec: 4.3,
-          remainingSec: 4.3,
-          counterHint: '高傷重擊！看準最後 1.35 秒握拳【盾】完美反彈！',
-        };
-      }
-      if (mod === 2) {
-        return {
-          id,
-          kind: 'seal_break',
-          nameZh: '評選規章破印試煉',
-          damage: Math.round(68 * rageMult),
-          durationSec: 5.8,
-          remainingSec: 5.8,
-          counterHint: '依序結出上方 3 印打斷！失敗將讓 BOSS 回盾回血！',
-          requiredSeals: ['water', 'water', 'thunder'],
-          brokenIndices: [],
-        };
-      }
-      return {
-        id,
-        kind: 'barrier',
-        nameZh: '合乎規定・官腔護壁',
-        damage: Math.round(38 * rageMult),
-        durationSec: 4.0,
-        remainingSec: 4.0,
-        counterHint: '張開護盾！用【火+雷 超載】或低音聲浪擊碎！',
-      };
-    }
-
-    if (bossIndex === 1) {
-      const mod = step % 4;
-      if (mod === 0) {
-        return {
-          id,
-          kind: 'seal_break',
-          nameZh: '行政疏失破印矩陣',
-          damage: Math.round(82 * rageMult),
-          durationSec: 5.6,
-          remainingSec: 5.6,
-          counterHint: '限時依序結出 3 印打斷，否則觸發全場暴走回盾！',
-          requiredSeals: ['fire', 'water', 'earth'],
-          brokenIndices: [],
-        };
-      }
-      if (mod === 1) {
-        return {
-          id,
-          kind: 'heavy',
-          nameZh: '名單蒸發天雷（重擊）',
-          damage: Math.round(92 * rageMult),
-          durationSec: 4.1,
-          remainingSec: 4.1,
-          counterHint: '致命雷擊！最後 1.35 秒握拳【盾印】反彈！',
-        };
-      }
-      if (mod === 2) {
-        return {
-          id,
-          kind: 'barrier',
-          nameZh: '事後補寄公文護壁',
-          damage: Math.round(48 * rageMult),
-          durationSec: 3.8,
-          remainingSec: 3.8,
-          counterHint: '以【火+雷 超載】快速擊穿厚重護盾！',
-        };
-      }
-      return {
-        id,
-        kind: 'attack',
-        nameZh: '禮堂失控電弧',
-        damage: Math.round(54 * rageMult),
-        durationSec: 3.5,
-        remainingSec: 3.5,
-        counterHint: '快節奏突襲！保持護盾並抓準完美格擋！',
-      };
-    }
-
-    const mod = step % 4;
-    if (mod === 0) {
-      return {
-        id,
-        kind: 'barrier',
-        nameZh: '無記名迴避・相位重構',
-        damage: Math.round(56 * rageMult),
-        durationSec: 3.9,
-        remainingSec: 3.9,
-        counterHint: '首領動態切換弱點並張開重盾，立刻調整三印屬性！',
-      };
-    }
-    if (mod === 1) {
-      const pool: SealId[] = ['fire', 'water', 'thunder', 'earth'];
-      const req: SealId[] = [
-        pool[step % pool.length],
-        pool[(step + 1) % pool.length],
-        pool[(step + 2) % pool.length],
-        pool[(step + 3) % pool.length],
-      ];
-      return {
-        id,
-        kind: 'seal_break',
-        nameZh: '真相公開・四印審判',
-        damage: Math.round(98 * rageMult),
-        durationSec: 6.4,
-        remainingSec: 6.4,
-        counterHint: '終極 4 印破印試煉！依序比出四印才可令其破防！',
-        requiredSeals: req,
-        brokenIndices: [],
-      };
-    }
-    if (mod === 2) {
-      return {
-        id,
-        kind: 'heavy',
-        nameZh: '校方欺我太甚（超重擊）',
-        damage: Math.round(112 * rageMult),
-        durationSec: 4.0,
-        remainingSec: 4.0,
-        counterHint: '滅團級重擊！務必在最後 1.35 秒握拳或聖泉鏡盾反彈！',
-      };
     }
     return {
       id,
-      kind: 'attack',
-      nameZh: '熱心服務獎・一刀兩斷',
-      damage: Math.round(64 * rageMult),
-      durationSec: 3.3,
-      remainingSec: 3.3,
-      counterHint: '極速撕裂連擊！格擋並迅速回擊！',
+      kind: move.kind,
+      nameZh: move.nameZh,
+      damage: Math.round(move.damage * rageMult),
+      durationSec: move.durationSec,
+      remainingSec: move.durationSec,
+      counterHint: move.hint,
+      requiredSeals,
+      brokenIndices: requiredSeals ? [] : undefined,
+      hits: move.hits,
+      hitGap: move.hitGap,
+      lockSec: move.lockSec,
+      voice: move.voice,
     };
   }
 
@@ -497,6 +397,7 @@ export class BattleEngine {
       Math.floor(s.ultGauge), s.sealQueue.join(''), s.combo, s.score, s.totalDamage, s.spellsCast,
       s.perfectParries, s.combatLog[0]?.id ?? 0, this.visual.bossIntroTriggerId, s.hpScale,
       s.bossWeakness, s.bossMaxHp, s.playerMaxHp, s.playerMaxMana, s.maxCombo, s.playerDown,
+      s.sealLock ? `${s.sealLock.seal}${Math.ceil(s.sealLock.sec * 10)}` : '',
     ].join('|');
   }
 
@@ -526,6 +427,9 @@ export class BattleEngine {
     const keepSpells = bossIndex > 0 && this.state.phase === 'stage_clear' ? this.state.spellsCast : 0;
 
     this.state = this.createInitialState(bossIndex, 'fighting', hpScale);
+    spellSynth.preloadBossLines((BOSS_MOVES[bossIndex] ?? []).map((m) => m.voice));
+    this.pendingHits = [];
+    this.lastMoveKind = null;
     if (bossIndex > 0 && keepScore > 0) {
       this.state.score = keepScore;
       this.state.maxCombo = keepMaxCombo;
@@ -552,6 +456,9 @@ export class BattleEngine {
   /** 擺好某位首領、停在「準備」畫面（從地圖遭遇進來、或回到主畫面時重置） */
   prepareBattle(bossIndex = 0, hpScale = this.state.hpScale || 1.0) {
     this.state = this.createInitialState(bossIndex, 'ready', hpScale);
+    spellSynth.preloadBossLines((BOSS_MOVES[bossIndex] ?? []).map((m) => m.voice));
+    this.pendingHits = [];
+    this.lastMoveKind = null;
     this.state.bossIntroTriggerId = this.visual.bossIntroTriggerId;
     this.visual.projectiles = [];
     this.visual.particles = [];
@@ -656,6 +563,11 @@ export class BattleEngine {
 
   queueSeal(seal: SealId) {
     if (this.state.playerDown) return;
+    if (this.state.sealLock && this.state.sealLock.seal === seal) {
+      this.spawnFloat(0.3, 0.5, `${SEALS[seal].nameZh}被封住了！`, '#9fd0ff', 1.0, `再 ${this.state.sealLock.sec.toFixed(1)} 秒`);
+      this.emit(true);
+      return;
+    }
     if (this.state.phase === 'ready' && !this.remoteControlled) {
       this.startBattle(this.state.bossIndex, this.state.hpScale);
     }
@@ -1014,19 +926,33 @@ export class BattleEngine {
   }
 
   /** Receives Boss damage on local player (called by Host directly or via WS broadcast on Guest) */
-  receiveBossAttack(rawDamage: number, intentName: string, heavy: boolean) {
+  receiveBossAttack(rawDamage: number, intentName: string, heavy: boolean, opts: BossHitOpts = {}) {
     if (this.state.phase !== 'fighting' || rawDamage <= 0) return;
     const boss = BOSSES[this.state.bossIndex] || BOSSES[0];
+    const rain = opts.style === 'rain';
 
-    this.visual.bossAttackAnimSec = this.visual.bossAttackAnimDuration;
-    this.visual.bossAttackHeavy = heavy;
-    this.visual.bossAttackName = intentName;
-    this.visual.bossAttackTriggerId += 1;
-    spellSynth.playAwardCelebration('attack');
+    // 連擊的第 2 下之後不再重複喊話與出招動畫
+    if (!opts.quiet) {
+      this.visual.bossAttackAnimSec = this.visual.bossAttackAnimDuration;
+      this.visual.bossAttackHeavy = heavy;
+      this.visual.bossAttackName = intentName;
+      this.visual.bossAttackTriggerId += 1;
+      const line = opts.voice ? BOSS_VOICE[opts.voice] : undefined;
+      if (line && opts.voice) {
+        spellSynth.playBossLine(opts.voice);
+        this.visual.bossLineText = line.text;
+        this.visual.bossLineUntil = this.visual.time + Math.max(1.2, line.duration / (line.rate ?? 1) + 0.25);
+      } else {
+        spellSynth.playAwardCelebration('attack');
+        this.visual.bossLineText = '再拔一獎！';
+        this.visual.bossLineUntil = this.visual.time + 1.22;
+      }
+    }
 
     // Tighter tactical Perfect Parry window (1.35s before hit) so holding fist forever only blocks 50%!
+    // 從天而降的攻擊沒有對準首領的反彈路徑：只能握拳減傷
     const isRecentGuard = this.state.guarding && this.visual.time - this.guardStartedAt < 1.35;
-    const isPerfectParry = this.state.playerReflect || isRecentGuard;
+    const isPerfectParry = !rain && (this.state.playerReflect || isRecentGuard);
 
     this.visual.projectiles.push({
       id: this.nextId++,
@@ -1034,10 +960,18 @@ export class BattleEngine {
       element: boss.weakness,
       color: boss.color,
       progress: 0,
-      powerScale: heavy ? 1.35 : 1.0,
+      powerScale: heavy ? 1.35 : rain ? 0.7 : 1.0,
       isCrit: heavy,
       fromBoss: true,
+      fromSky: rain || undefined,
     });
+
+    // 封印：所有玩家的這個印記暫時不能用
+    if (opts.lock && !this.state.playerDown) {
+      this.state.sealLock = { seal: opts.lock.seal, sec: opts.lock.sec };
+      this.spawnFloat(0.3, 0.46, `${SEALS[opts.lock.seal].nameZh}被封印了！`, '#9fd0ff', 1.2, `${opts.lock.sec} 秒內無法使用`);
+      this.addLog('BOSS', `${boss.nameZh} 封住了你的${SEALS[opts.lock.seal].nameZh}（${opts.lock.sec} 秒）！`, 'negative');
+    }
 
     // 已倒下（觀戰中）：看得到首領出招，但不再受傷
     if (this.state.playerDown) {
@@ -1140,6 +1074,14 @@ export class BattleEngine {
     }
   }
 
+  /** 連擊 / 落雨的後續段數（房主端排程） */
+  private pendingHits: Array<{ at: number; damage: number; name: string; opts: BossHitOpts }> = [];
+
+  private fireBossHit(damage: number, name: string, heavy: boolean, opts: BossHitOpts) {
+    this.hooks.onHostBossAttack?.(damage, name, heavy, opts);
+    this.receiveBossAttack(damage, name, heavy, opts);
+  }
+
   private executeBossIntent() {
     const intent = this.state.intent;
     const boss = BOSSES[this.state.bossIndex] || BOSSES[0];
@@ -1167,8 +1109,19 @@ export class BattleEngine {
     }
 
     if (intent.damage > 0) {
-      this.hooks.onHostBossAttack?.(intent.damage, intent.nameZh, intent.kind === 'heavy');
-      this.receiveBossAttack(intent.damage, intent.nameZh, intent.kind === 'heavy');
+      const style: BossHitOpts['style'] = intent.kind === 'rain' ? 'rain' : intent.kind === 'combo' ? 'combo' : 'normal';
+      const heavy = intent.kind === 'heavy' || intent.kind === 'dash';
+      const lock = intent.kind === 'lock' ? { seal: this.state.bossWeakness, sec: intent.lockSec ?? 5 } : undefined;
+      this.fireBossHit(intent.damage, intent.nameZh, heavy, { style, voice: intent.voice, lock });
+      const hits = intent.hits ?? 1;
+      for (let k = 1; k < hits; k++) {
+        this.pendingHits.push({
+          at: this.visual.time + k * (intent.hitGap ?? 0.4),
+          damage: intent.damage,
+          name: intent.nameZh,
+          opts: { style, quiet: true },
+        });
+      }
     }
 
     if (this.state.phase === 'fighting') {
@@ -1225,6 +1178,28 @@ export class BattleEngine {
     this.state.bossOpeningSec = Math.max(0, this.state.bossOpeningSec - dt);
     const manaRegen = this.state.guarding ? 4.2 : 7.6;
     this.state.playerMana = Math.min(this.state.playerMaxMana, this.state.playerMana + manaRegen * dt);
+
+    // 封印倒數（每位玩家各自計時）
+    if (this.state.sealLock) {
+      this.state.sealLock.sec -= dt;
+      if (this.state.sealLock.sec <= 0) {
+        this.state.sealLock = null;
+        this.spawnFloat(0.3, 0.5, '封印解除', '#9fd0ff', 1.0);
+        this.emit(true);
+      }
+    }
+
+    // 連擊 / 落雨的後續段數
+    if (this.pendingHits.length && !this.remoteControlled) {
+      if (this.state.phase !== 'fighting') this.pendingHits = [];
+      else {
+        const due = this.pendingHits.filter((h) => h.at <= this.visual.time);
+        if (due.length) {
+          this.pendingHits = this.pendingHits.filter((h) => h.at > this.visual.time);
+          for (const h of due) this.fireBossHit(h.damage, h.name, false, h.opts);
+        }
+      }
+    }
 
     if (!this.remoteControlled) {
       if (this.visual.bossIntroSec > 0) {

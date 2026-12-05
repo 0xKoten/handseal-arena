@@ -11,6 +11,10 @@ const INTENT_TONE: Record<BossIntentKind, Tone> = {
   heavy: 'danger',
   seal_break: 'gold',
   barrier: 'azure',
+  combo: 'danger',
+  rain: 'neutral',
+  dash: 'danger',
+  lock: 'azure',
 };
 
 const SEGMENTS = 12;
@@ -48,7 +52,7 @@ export function BossBar({ battle }: { battle: BattleSnapshot }) {
     ? Math.max(0, Math.min(1, battle.bossStaggerSec / 4.8))
     : 1 - Math.max(0, Math.min(1, remaining / Math.max(0.1, intent.durationSec)));
   const tone: Tone = staggered ? 'azure' : INTENT_TONE[intent.kind] ?? 'neutral';
-  const urgent = fighting && !staggered && remaining <= 1.6 && (intent.kind === 'attack' || intent.kind === 'heavy');
+  const urgent = fighting && !staggered && remaining <= 1.6 && intent.kind !== 'seal_break' && intent.kind !== 'barrier';
   const filled = Math.round(ratio * SEGMENTS);
 
   return (
@@ -62,6 +66,11 @@ export function BossBar({ battle }: { battle: BattleSnapshot }) {
         {battle.bossEnraged && <span className="boss-chip enraged">狂暴</span>}
         {staggered && <span className="boss-chip stagger">破防</span>}
         {!staggered && battle.bossOpeningSec > 0 && <span className="boss-chip opening">破綻</span>}
+        {battle.sealLock && (
+          <span className="boss-chip locked">
+            封{SEALS[battle.sealLock.seal].kanji} {battle.sealLock.sec.toFixed(1)}s
+          </span>
+        )}
         <span
           className="boss-weak"
           style={{ '--seal': weakColor } as React.CSSProperties}

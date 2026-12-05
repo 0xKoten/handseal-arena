@@ -46,7 +46,7 @@ export interface SpellRecipe {
   description: string;
 }
 
-export type BossIntentKind = 'attack' | 'heavy' | 'seal_break' | 'barrier';
+export type BossIntentKind = 'attack' | 'heavy' | 'seal_break' | 'barrier' | 'combo' | 'rain' | 'dash' | 'lock';
 
 export interface BossIntent {
   id: string;
@@ -58,6 +58,13 @@ export interface BossIntent {
   counterHint: string;
   requiredSeals?: SealId[];
   brokenIndices?: number[];
+  /** 連擊 / 落雨的段數與間隔 */
+  hits?: number;
+  hitGap?: number;
+  /** 封印秒數 */
+  lockSec?: number;
+  /** 出招時播放的語音 id */
+  voice?: string;
 }
 
 export interface BossDefinition {
@@ -159,6 +166,8 @@ export interface SpellProjectile {
   powerScale: number;
   isCrit: boolean;
   fromBoss?: boolean;
+  /** 首領的「從天而降」攻擊：從玩家頭頂落下 */
+  fromSky?: boolean;
   fromSlot?: number;
   /** 首領閃避成功：投射物飛向原位落空 */
   missed?: boolean;
@@ -217,6 +226,8 @@ export interface BattleSnapshot {
   combatLog: CombatLogEntry[];
   /** 多人連線中倒下 → 觀戰（不能行動、不再受傷），直到過關或全員倒下 */
   playerDown: boolean;
+  /** 首領「封印」：這個印記暫時不能用 */
+  sealLock: { seal: SealId; sec: number } | null;
 }
 
 export interface RoomPlayer {

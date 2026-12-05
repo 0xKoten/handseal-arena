@@ -78,6 +78,45 @@ function narrate(
     }
   }
 
+  if (battle.sealLock && battle.sealLock.sec > 0 && remaining > 1.6) {
+    const s = SEALS[battle.sealLock.seal];
+    return [
+      { text: `* 你的${s.nameZh}被封住了！`, extra: ` ${battle.sealLock.sec.toFixed(1)}s`, tone: 'warn' },
+      { text: `* 先用其他屬性組合，「${s.gestureShort}」暫時沒反應。` },
+    ];
+  }
+
+  if (intent.kind === 'combo' && remaining <= 3.2) {
+    return [
+      { text: `* ${name} 準備連續攻擊「${intent.nameZh}」！`, extra: ` ${remaining.toFixed(1)}s`, tone: 'warn' },
+      guarding
+        ? { text: '* 你握緊了拳頭。撐住每一下！', tone: 'good' }
+        : { text: `* ${intent.hits ?? 3} 連擊！握拳格擋，抓準第一下可以反彈。` },
+    ];
+  }
+
+  if (intent.kind === 'rain' && remaining <= 3.2) {
+    return [
+      { text: `* 頭頂傳來聲音……「${intent.nameZh}」！`, extra: ` ${remaining.toFixed(1)}s`, tone: 'warn' },
+      guarding ? { text: '* 你護住了頭。傷害減半！', tone: 'good' } : { text: '* 從天而降，無法反彈——握拳可以減傷一半。' },
+    ];
+  }
+
+  if (intent.kind === 'dash' && remaining <= 3.4) {
+    return [
+      { text: `* ${name} 壓低身子，準備衝過來！`, extra: ` ${remaining.toFixed(1)}s`, tone: 'warn' },
+      guarding ? { text: '* 你握緊了拳頭。準備反彈！', tone: 'good' } : { text: '* 衝到面前的瞬間握拳，可以完美反彈！' },
+    ];
+  }
+
+  if (intent.kind === 'lock' && remaining <= 3.2) {
+    const s = SEALS[battle.bossWeakness];
+    return [
+      { text: `* ${name} 盯著你的「${s.gestureShort}」……`, extra: ` ${remaining.toFixed(1)}s`, tone: 'warn' },
+      { text: `* 它要封住你的${s.nameZh}！先換其他屬性備戰。` },
+    ];
+  }
+
   if (intent.kind === 'heavy' && remaining <= 3.8) {
     return [
       { text: `* ${name} 正在蓄力「${intent.nameZh}」……`, extra: ` ${remaining.toFixed(1)}s`, tone: 'warn' },
@@ -246,15 +285,16 @@ export function BattleBox({
         <div className="ut-gestures" aria-label="四大手勢">
           {SEAL_ORDER.map((id) => {
             const on = detectedSeal === id;
+            const locked = battle.sealLock?.seal === id;
             return (
               <div
                 key={id}
-                className={`ut-gesture${on ? ' is-on' : ''}`}
+                className={`ut-gesture${on ? ' is-on' : ''}${locked ? ' is-locked' : ''}`}
                 style={{ '--seal': ELEMENT_HEX[id] } as React.CSSProperties}
                 title={`${SEALS[id].nameZh}：${SEALS[id].gestureZh}`}
               >
                 <HandGestureIcon seal={id} size={24} color={on ? '#ffffff' : ELEMENT_HEX[id]} />
-                <span>{SEALS[id].kanji}</span>
+                <span>{locked ? '封' : SEALS[id].kanji}</span>
               </div>
             );
           })}
