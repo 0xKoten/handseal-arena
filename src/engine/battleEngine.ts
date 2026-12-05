@@ -103,6 +103,21 @@ export class BattleEngine {
     this.hooks = hooks;
   }
 
+  /** 多人連線（房內 2 人以上）：倒下改為觀戰，而不是直接結束 */
+  private coop = false;
+
+  setCoop(coop: boolean) {
+    this.coop = coop;
+  }
+
+  /** 房主確認全員倒下 → 整場落敗 */
+  declareSquadDefeat() {
+    if (this.state.phase !== 'fighting') return;
+    this.state.phase = 'defeat';
+    this.addLog('SYSTEM', '全員倒下……調整手勢與護盾節奏再戰！', 'negative');
+    this.emit(true);
+  }
+
   setRemoteControlled(remote: boolean) {
     this.remoteControlled = remote;
   }
@@ -157,6 +172,7 @@ export class BattleEngine {
           highlight: 'hue',
         },
       ],
+      playerDown: false,
     };
   }
 
@@ -213,7 +229,18 @@ export class BattleEngine {
     }
   }
 
+  /**
+   * 首領出招節奏：一般 / 重擊 / 護壁約快 25%；破印儀式要留時間比手勢，只快 10%。
+   * （狂暴時 tick 另外再加速 1.32 倍；最短仍保留完美格擋的 1.35 秒窗口）
+   */
   private rollNextIntent(bossIndex: number, step: number): BossIntent {
+    const it = this.rollIntentBase(bossIndex, step);
+    const ritual = it.kind === 'seal_break';
+    const dur = Math.max(ritual ? 4.4 : 2.3, Math.round(it.durationSec * (ritual ? 0.9 : 0.75) * 100) / 100);
+    return { ...it, durationSec: dur, remainingSec: dur };
+  }
+
+  private rollIntentBase(bossIndex: number, step: number): BossIntent {
     const id = `intent_${bossIndex}_${step}_${this.nextId++}`;
     const rageMult = this.state?.bossEnraged ? 1.25 : 1.0;
 
@@ -405,6 +432,10 @@ export class BattleEngine {
     const prevHp = this.state.bossHp;
     const prevPhase = this.state.phase;
     const prevBossIndex = this.state.bossIndex;
+    if (bossState.phase !== 'fighting' && this.state.playerDown) {
+      this.state.playerDown = false;
+      this.state.playerHp = this.state.playerMaxHp;
+    }
     this.state.phase = bossState.phase;
     this.state.bossIndex = bossState.bossIndex;
     this.state.bossHp = bossState.bossHp;
@@ -445,10 +476,39 @@ export class BattleEngine {
     };
   }
 
+  /**
+   * 每幀讀取用（3D 迴圈）：直接回傳內部狀態，不複製陣列，避免每秒 60 次配置記憶體。
+   * 呼叫端只能讀，不可修改，也不可跨幀保留這個物件。
+   */
+  peekSnapshot(): Readonly<BattleSnapshot> {
+    this.state.bossIntroTriggerId = this.visual.bossIntroTriggerId;
+    return this.state;
+  }
+
+  /** 介面實際會顯示的值（計時器取到 0.1 秒）；沒變就不必通知 React 重繪 */
+  private uiSignature(): string {
+    const s = this.state;
+    const it = s.intent;
+    return [
+      s.phase, s.bossIndex, Math.round(s.bossHp), Math.round(s.bossShield), s.bossEnraged,
+      Math.ceil(s.bossStaggerSec * 10), Math.ceil(s.bossOpeningSec * 10), s.bossDodges,
+      it.kind, it.nameZh, Math.ceil(it.remainingSec * 10), it.brokenIndices?.length ?? -1,
+      Math.round(s.playerHp), Math.round(s.playerShield), Math.round(s.playerMana), s.playerReflect, s.guarding,
+      Math.floor(s.ultGauge), s.sealQueue.join(''), s.combo, s.score, s.totalDamage, s.spellsCast,
+      s.perfectParries, s.combatLog[0]?.id ?? 0, this.visual.bossIntroTriggerId, s.hpScale,
+      s.bossWeakness, s.bossMaxHp, s.playerMaxHp, s.playerMaxMana, s.maxCombo, s.playerDown,
+    ].join('|');
+  }
+
+  private lastUiSignature = '';
+
   private emit(force = false) {
     const now = performance.now();
     if (force || now - this.lastEmitMs >= 50) {
       this.lastEmitMs = now;
+      const sig = this.uiSignature();
+      if (!force && sig === this.lastUiSignature) return;
+      this.lastUiSignature = sig;
       const snap = this.getSnapshot();
       this.onChange(snap);
       for (const listener of this.listeners) {
@@ -489,6 +549,21 @@ export class BattleEngine {
     this.emit(true);
   }
 
+  /** 擺好某位首領、停在「準備」畫面（從地圖遭遇進來、或回到主畫面時重置） */
+  prepareBattle(bossIndex = 0, hpScale = this.state.hpScale || 1.0) {
+    this.state = this.createInitialState(bossIndex, 'ready', hpScale);
+    this.state.bossIntroTriggerId = this.visual.bossIntroTriggerId;
+    this.visual.projectiles = [];
+    this.visual.particles = [];
+    this.visual.floats = [];
+    this.visual.shake = 0;
+    this.visual.ultBeam = 0;
+    this.visual.bossIntroSec = 0;
+    this.visual.bossAttackAnimSec = 0;
+    spellSynth.stopAwardCelebration();
+    this.emit(true);
+  }
+
   setHpScale(hpScale: number) {
     const clamped = Math.max(0.5, Math.min(4.0, hpScale));
     const ratio = this.state.bossMaxHp > 0 ? this.state.bossHp / this.state.bossMaxHp : 1;
@@ -509,6 +584,7 @@ export class BattleEngine {
   }
 
   setGuarding(active: boolean) {
+    if (this.state.playerDown) active = false;
     if (this.state.guarding === active) return;
     this.state.guarding = active;
     if (active) {
@@ -579,6 +655,7 @@ export class BattleEngine {
   }
 
   queueSeal(seal: SealId) {
+    if (this.state.playerDown) return;
     if (this.state.phase === 'ready' && !this.remoteControlled) {
       this.startBattle(this.state.bossIndex, this.state.hpScale);
     }
@@ -609,6 +686,7 @@ export class BattleEngine {
     keyword: string | null = null,
     aim?: AimState
   ): boolean {
+    if (this.state.playerDown) return false;
     if (this.state.phase === 'ready' && !this.remoteControlled) {
       this.startBattle(this.state.bossIndex, this.state.hpScale);
     }
@@ -961,6 +1039,12 @@ export class BattleEngine {
       fromBoss: true,
     });
 
+    // 已倒下（觀戰中）：看得到首領出招，但不再受傷
+    if (this.state.playerDown) {
+      this.emit(true);
+      return;
+    }
+
     if (isPerfectParry) {
       const reflectDmg = Math.round(rawDamage * (this.state.playerReflect ? 2.2 : 1.55));
       this.state.playerReflect = false;
@@ -1018,14 +1102,18 @@ export class BattleEngine {
         incoming > 0 ? 'negative' : 'neutral'
       );
 
-      if (this.state.playerHp <= 0 && !this.remoteControlled) {
+      if (this.state.playerHp <= 0 && (this.coop || this.remoteControlled)) {
+        // 多人連線：倒下後觀戰，隊友繼續打；全員倒下時由房主宣告落敗
+        this.state.playerHp = 0;
+        this.state.playerDown = true;
+        this.state.guarding = false;
+        this.state.playerReflect = false;
+        this.state.sealQueue = [];
+        this.spawnFloat(0.5, 0.42, '你倒下了', '#ff4040', 1.3, '觀戰中：隊友還在奮戰');
+        this.addLog('COOP', '你倒下了……轉為觀戰，為隊友加油！', 'negative');
+      } else if (this.state.playerHp <= 0) {
         this.state.phase = 'defeat';
         this.addLog('SYSTEM', '魔力耗盡倒下……調整手勢與護盾節奏再戰！', 'negative');
-      } else if (this.state.playerHp <= 0 && this.remoteControlled) {
-        // In multiplayer raid, fallen guest revives with 40% HP after brief penalty so squad keeps playing!
-        this.state.playerHp = Math.round(this.state.playerMaxHp * 0.4);
-        this.state.playerShield = 20;
-        this.addLog('COOP', '觸發聖殿靈魂復甦（回復 40% HP），繼續協戰！', 'hue');
       }
     }
 

@@ -87,17 +87,19 @@ class SpellSynthEngine {
   }
 
   /**
-   * Plays synchronized award_audio.aac for Boss Entrance (full 0.00s–3.82s)
-   * or Boss Attack tear+shout climax (1.46s–2.68s at 1.15x).
+   * 首領的真人喊聲 award_audio.aac（「校方欺我太甚……再拔一獎！」）：
+   * - intro：進場播完整句（0.00–3.82s）
+   * - attack：每次攻擊只播「再拔一獎」（2.50s 起到結尾，約 1.3s）
+   *   （經 Whisper 逐字時間軸確認：1.5–2.55s 幾乎無聲，「再拔一獎」在 2.60–3.65s）
    */
   playAwardCelebration(mode: 'intro' | 'attack') {
     if (this.muted || typeof window === 'undefined') return;
     this.stopAwardCelebration();
 
-    const offsetSec = mode === 'intro' ? 0 : 1.46;
-    const durationSec = mode === 'intro' ? 3.85 : 1.24;
-    const rate = mode === 'intro' ? 1.0 : 1.15;
-    const vol = mode === 'intro' ? 0.92 : 0.78;
+    const offsetSec = mode === 'intro' ? 0 : 2.5;
+    const durationSec = mode === 'intro' ? 3.85 : 1.32;
+    const rate = mode === 'intro' ? 1.0 : 1.05;
+    const vol = mode === 'intro' ? 0.92 : 0.9;
 
     const ctx = this.ensureCtx();
     if (ctx) {

@@ -362,7 +362,7 @@ export const BOSSES: BossDefinition[] = [
     enrageQuoteZh: '「三個月不給書面回覆？審查黑箱給我燒乾淨！」',
     clearEpilogue:
       '第一道無記名黑箱迷霧被擊碎！你取得了失蹤的評選會議紀錄，緊接著趕往正在進行中的畢業典禮大禮堂……',
-    maxHp: 2200,
+    maxHp: 3600,
     startingShield: 120,
     weakness: 'water',
     resistance: 'fire',
@@ -383,7 +383,7 @@ export const BOSSES: BossDefinition[] = [
     enrageQuoteZh: '「行政疏失？全場音響跟名單一起給我炸開吧！！」',
     clearEpilogue:
       '校方終於坦承名單行政疏失並緊急補件，但壓抑三個月的真相仍未公開——舞台正中央，最後一場對決即將引爆！',
-    maxHp: 3100,
+    maxHp: 5200,
     startingShield: 240,
     weakness: 'fire',
     resistance: 'thunder',
@@ -404,7 +404,7 @@ export const BOSSES: BossDefinition[] = [
     enrageQuoteZh: '「無記名投票、迴避原則……我要全天下看見真相！！」',
     clearEpilogue:
       '風暴終於平息！破碎的獎狀化作漫天金光，評選程序透明化與正式書面說明終於落實——「再拔一獎」事件畫下傳奇句點！',
-    maxHp: 4200,
+    maxHp: 7000,
     startingShield: 360,
     weakness: 'thunder',
     color: '#9b2c6f',

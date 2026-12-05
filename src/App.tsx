@@ -28,6 +28,12 @@ import { GameOverScreen, PhasePanel } from './components/hud/PhaseCard';
 import { ScreenFx } from './components/hud/ScreenFx';
 import { VictoryCinematic, type CinematicShot } from './components/hud/VictoryCinematic';
 import { PrologueOverlay } from './components/hud/PrologueOverlay';
+import { SpectatePanel } from './components/hud/SpectatePanel';
+import { CharacterSelect, TitleScreen } from './components/TitleScreen';
+import { Overworld } from './overworld/Overworld';
+import { adventureSummary, clearAdventure, loadAdventure, newAdventure, saveAdventure, type AdventureState } from './overworld/save';
+import type { DialogLine } from './overworld/mapData';
+import { loadSavedCharacter, saveCharacter, type CharacterId } from './data/characters';
 import { ELEMENT_HEX } from './three/vfx';
 import type {
   AimState,
@@ -98,6 +104,17 @@ function readSavedReduceMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 }
 
+/** 打倒各幕首領、回到地圖時的旁白 */
+const CLEAR_NOTICE: DialogLine[][] = [
+  [
+    { text: '* 評審會場的怒火熄滅了。' },
+    { text: '* 你撿起了失蹤的評選會議紀錄。' },
+    { text: '* （大禮堂的門……好像可以進去了。）' },
+  ],
+  [{ text: '* 禮堂的雷聲停了。' }, { text: '* 舞台中央，傳來紙張被撕開的聲音……' }],
+  [{ text: '* 畢典風暴，平息了。' }, { text: '* （到處走走吧。大家都有話想對你說。）' }],
+];
+
 export default function App() {
   // Game UI/UX Screen Stack (replaces boolean overlay soup; handles focus trap & focus restore)
   const {
@@ -115,6 +132,9 @@ export default function App() {
   const roomDrawerOpen = isScreenOpen('coop');
   const activeModal: 'none' | 'grimoire' | 'lab' =
     topScreen === 'grimoire' ? 'grimoire' : topScreen === 'lab' ? 'lab' : 'none';
+  // 校準畫面開著時才需要逐幀的原始追蹤資料，其他時候只在畫面會變時更新 React
+  const labOpenRef = useRef(false);
+  labOpenRef.current = activeModal === 'lab';
 
   const [uiScale, setUiScale] = useState<UiScaleOption>(readSavedUiScale);
   const [reduceMotion, setReduceMotion] = useState<boolean>(readSavedReduceMotion);
@@ -235,10 +255,33 @@ export default function App() {
       // 無痕模式等無法寫入時，下次再播一次也無妨
     }
   }, []);
+  // ---- 畫面流程：主畫面 / 選角 / 地圖探索 / 戰鬥 ----
+  type Scene = 'title' | 'select' | 'overworld' | 'battle';
+  const [scene, setScene] = useState<Scene>(() =>
+    new URLSearchParams(window.location.search).get('room') ? 'battle' : 'title'
+  );
+  const sceneRef = useRef(scene);
+  sceneRef.current = scene;
+  const [mode, setMode] = useState<'free' | 'adventure'>('free');
+  const [characterId, setCharacterId] = useState<CharacterId>(loadSavedCharacter);
+  const characterRef = useRef(characterId);
+  characterRef.current = characterId;
+  const [adventure, setAdventure] = useState<AdventureState | null>(null);
+  const [owEntry, setOwEntry] = useState<{ key: number; notice?: DialogLine[] }>({ key: 0 });
+  const [saveSummary, setSaveSummary] = useState<string | null>(() => {
+    const sv = loadAdventure();
+    return sv ? adventureSummary(sv) : null;
+  });
+  const [selectReturn, setSelectReturn] = useState<Scene>('title');
+
   useEffect(() => {
-    // 連線房間中被房主開戰時，直接收起序章
-    if (prologueOpen && battle.phase !== 'ready') setPrologueOpen(false);
-  }, [prologueOpen, battle.phase]);
+    // 連線房間中被房主開戰時：收起序章、直接切到戰鬥畫面
+    if (battle.phase === 'fighting' && room && sceneRef.current !== 'battle') {
+      setPrologueOpen(false);
+      setMode('free');
+      setScene('battle');
+    }
+  }, [battle.phase, room]);
 
   const cineShotRef = useRef<CinematicShot>('none');
   const [cinematic, setCinematic] = useState<{ key: number; bossIndex: number } | null>(null);
@@ -295,6 +338,9 @@ export default function App() {
 
   const mpRef = useRef<MultiplayerClient | null>(null);
   const [hand, setHand] = useState<HandTelemetry>(INITIAL_HAND);
+  const handUiRef = useRef<HandTelemetry | null>(null);
+  const handUiAtRef = useRef(0);
+  const voiceUiRef = useRef({ active: false, at: 0 });
   const [camReconnecting, setCamReconnecting] = useState(false);
   const [voice, setVoice] = useState<VoiceTelemetry>(INITIAL_VOICE);
 
@@ -423,6 +469,8 @@ export default function App() {
 
   useEffect(() => {
     engine.setRemoteControlled(isGuest);
+    // 房內有隊友時：倒下改為觀戰
+    engine.setCoop(Boolean(room && room.players.length > 1));
     engine.setHooks({
       onLocalSpellCast: (payload) => {
         if (room) mpRef.current?.sendCoopSpell(payload);
@@ -443,6 +491,11 @@ export default function App() {
     const bossInterval = isHost
       ? window.setInterval(() => {
           const snap = engine.getSnapshot();
+          // 房主（自己也倒下時）確認全員都倒下 → 整場落敗；只要還有人站著就繼續
+          if (snap.phase === 'fighting' && snap.playerDown && room) {
+            const others = room.players.filter((p) => p.id !== mpClientId);
+            if (others.every((p) => p.down || p.hp <= 0)) engine.declareSquadDefeat();
+          }
           mpRef.current?.sendHostSync(engine.getSyncedBossState(), snap.hpScale);
         }, 110)
       : null;
@@ -457,6 +510,8 @@ export default function App() {
         sealQueue: snap.sealQueue,
         activeSeal: handRef.current.detectedSeal,
         totalDamage: snap.totalDamage,
+        avatar: characterRef.current,
+        down: snap.playerDown,
       });
     }, 180);
 
@@ -464,7 +519,7 @@ export default function App() {
       if (bossInterval) clearInterval(bossInterval);
       clearInterval(playerInterval);
     };
-  }, [room, isHost, engine]);
+  }, [room, isHost, engine, mpClientId]);
 
   const handleStartOrStage = useCallback(
     (bossIdx: number) => {
@@ -482,6 +537,95 @@ export default function App() {
     if (isGuest) return;
     handleStartOrStage((battle.bossIndex + 1) % BOSSES.length);
   }, [battle.bossIndex, handleStartOrStage, isGuest]);
+
+  const enterOverworld = useCallback((state: AdventureState, notice?: DialogLine[]) => {
+    setAdventure(state);
+    setMode('adventure');
+    setOwEntry({ key: performance.now(), notice });
+    setScene('overworld');
+  }, []);
+
+  const startAdventure = useCallback(
+    (fresh: boolean) => {
+      const saved = fresh ? null : loadAdventure();
+      if (fresh) {
+        clearAdventure();
+        setSaveSummary(null);
+      }
+      enterOverworld(
+        saved ?? newAdventure(),
+        saved
+          ? [{ text: '* （你回到了熟悉的校園。）' }]
+          : [
+              { text: '* 你站在校門口。' },
+              { text: '* 遠處的大禮堂，傳來畢業典禮的音樂……' },
+              { text: '* ……還有一陣不甘心的怒吼。' },
+            ]
+      );
+    },
+    [enterOverworld]
+  );
+
+  const handleEncounter = useCallback(
+    (bossIndex: number, state: AdventureState) => {
+      setAdventure(state);
+      setMode('adventure');
+      engine.prepareBattle(bossIndex, 1.0);
+      setScene('battle');
+    },
+    [engine]
+  );
+
+  const handleOverworldSave = useCallback((state: AdventureState) => {
+    saveAdventure(state);
+    setAdventure(state);
+    setSaveSummary(adventureSummary(state));
+  }, []);
+
+  const goTitle = useCallback(() => {
+    setCinematic(null);
+    cineShotRef.current = 'none';
+    if (!room) engine.prepareBattle(0, 1.0);
+    setScene('title');
+  }, [engine, room]);
+
+  /** 離開戰鬥：冒險模式回地圖（打贏就記錄並自動存檔），自由模式回主畫面 */
+  const handleLeaveBattle = useCallback(() => {
+    if (mode !== 'adventure' || !adventure) {
+      goTitle();
+      return;
+    }
+    setCinematic(null);
+    cineShotRef.current = 'none';
+    const snap = engine.getSnapshot();
+    const won = snap.phase === 'stage_clear' || snap.phase === 'victory';
+    engine.prepareBattle(snap.bossIndex, 1.0);
+    if (won) {
+      const cleared = [...adventure.cleared];
+      cleared[snap.bossIndex] = true;
+      const next = { ...adventure, cleared };
+      saveAdventure(next);
+      setSaveSummary(adventureSummary(next));
+      enterOverworld(next, CLEAR_NOTICE[snap.bossIndex]);
+    } else {
+      enterOverworld(
+        adventure,
+        snap.phase === 'defeat'
+          ? [{ text: '* 你撐住了最後一口氣。' }, { text: '* （決心還在。準備好了再回來吧。）' }]
+          : undefined
+      );
+    }
+  }, [mode, adventure, engine, enterOverworld, goTitle]);
+
+  const startFreeBattle = useCallback(
+    (openCoop: boolean) => {
+      setMode('free');
+      if (!room && (mode === 'adventure' || engine.getSnapshot().phase !== 'ready')) engine.prepareBattle(0, 1.0);
+      setScene('battle');
+      if (openCoop) pushScreen('coop');
+    },
+    [engine, mode, room, pushScreen]
+  );
 
   const handleSetHpScale = useCallback(
     (scale: number) => {
@@ -530,7 +674,16 @@ export default function App() {
         },
         onVoiceSealHint: undefined,
       },
-      (t) => setVoice(t)
+      (t) => {
+        // 聲浪資料每秒 60 次；畫面只是音量條，約 10 次 / 秒即可（施法時另外即時讀取）
+        const now = performance.now();
+        const ui = voiceUiRef.current;
+        if (t.active !== ui.active || now - ui.at >= (labOpenRef.current ? 66 : 100)) {
+          ui.active = t.active;
+          ui.at = now;
+          setVoice(t);
+        }
+      }
     );
     voiceEngineRef.current = ve;
     return () => {
@@ -560,6 +713,7 @@ export default function App() {
     chargeStartedAudioRef.current = false;
     setCastProgress(0);
     setCamReconnecting(false);
+    handUiRef.current = null;
     setHand((prev) => ({ ...INITIAL_HAND, error: prev.error }));
   }, []);
 
@@ -677,7 +831,8 @@ export default function App() {
             void reconnect('stalled');
           }
 
-          if (landmarkerReady && v && v.readyState >= 2 && v.currentTime !== lastVideoTime) {
+          // 不在戰鬥畫面時不跑手勢辨識（最吃 CPU 的部分），鏡頭本身保持連線
+          if (sceneRef.current === 'battle' && landmarkerReady && v && v.readyState >= 2 && v.currentTime !== lastVideoTime) {
             lastVideoTime = v.currentTime;
             frames++;
             if (now - fpsStamp >= 1000) {
@@ -691,7 +846,7 @@ export default function App() {
             const { lockedSeal, holdProgress } = tickSealStability(stability, classification, now, holdMsRef.current);
 
             engineRef.current?.setGuarding(classification.seal === 'earth' && classification.confidence > 0.72);
-            const snapCur = engineRef.current?.getSnapshot();
+            const snapCur = engineRef.current?.peekSnapshot();
             const curQueueLen = snapCur ? snapCur.sealQueue.length : 0;
             const hasCompletedSeals = curQueueLen >= REQUIRED_SEALS_TO_CAST;
             const isSealBreakTrial = snapCur?.intent.kind === 'seal_break';
@@ -707,7 +862,7 @@ export default function App() {
 
             // Dual-Hand Center-to-Outward Parting Launch — strictly requires completed 3-seal weave!
             if (classification.partingTriggered && engineRef.current) {
-              const snapNow = engineRef.current.getSnapshot();
+              const snapNow = engineRef.current.peekSnapshot();
               if (snapNow.phase === 'fighting') {
                 const ve = voiceEngineRef.current;
                 const vt = ve?.getTelemetry();
@@ -759,9 +914,24 @@ export default function App() {
               landmarks,
             };
             handRef.current = nextHand;
-            setHand(nextHand);
+            // 只有畫面上看得到的欄位變了才更新 React；FPS 每秒更新一次；校準畫面開著時即時更新
+            const shown = handUiRef.current;
+            const nowMs = performance.now();
+            if (
+              !shown ||
+              shown.handsCount !== nextHand.handsCount ||
+              shown.detectedSeal !== nextHand.detectedSeal ||
+              shown.releasing !== nextHand.releasing ||
+              shown.dualHandReady !== nextHand.dualHandReady ||
+              shown.partingArmed !== nextHand.partingArmed ||
+              nowMs - handUiAtRef.current >= (labOpenRef.current ? 66 : 1000)
+            ) {
+              handUiRef.current = nextHand;
+              handUiAtRef.current = nowMs;
+              setHand(nextHand);
+            }
             if (engineRef.current) {
-              updateCastProgressFromState(nextHand, engineRef.current.getSnapshot());
+              updateCastProgressFromState(nextHand, engineRef.current.peekSnapshot());
             }
           }
         } catch (err) {
@@ -832,8 +1002,9 @@ export default function App() {
     onRetry: () => handleStartOrStage(battle.bossIndex),
     onRestartAll: () => handleStartOrStage(0),
     onOpenGrimoire: openGrimoire,
-    onOpenPrologue: () => setPrologueOpen(true),
     playerName,
+    adventure: mode === 'adventure',
+    onLeave: handleLeaveBattle,
   };
   const showPhasePanel = battle.phase === 'ready' || battle.phase === 'stage_clear' || battle.phase === 'victory';
 
@@ -846,6 +1017,9 @@ export default function App() {
       data-top-screen={topScreen || 'hud'}
       data-phase={battle.phase}
       data-cinematic={cinematic || prologueOpen ? 'true' : undefined}
+      data-scene={scene}
+      data-mode={mode}
+      data-spectating={battle.playerDown && battle.phase === 'fighting' ? 'true' : undefined}
     >
       {/* 3D 世界（8-bit 像素化 + 限色抖色 + 像素粒子 + 世界座標 HUD） */}
       <Arena3D
@@ -859,6 +1033,8 @@ export default function App() {
         localPlayerColor={localPlayer?.color || '#5b9bff'}
         reduceMotion={reduceMotion}
         cinematicShotRef={cineShotRef}
+        active={scene === 'battle' && !prologueOpen}
+        characterId={characterId}
       />
 
       <ScreenFx battle={battle} />
@@ -871,6 +1047,50 @@ export default function App() {
           reduceMotion={reduceMotion}
           shotRef={cineShotRef}
           onDone={() => setCinematic(null)}
+        />
+      )}
+
+      {scene === 'title' && !prologueOpen && (
+        <TitleScreen
+          characterId={characterId}
+          saveSummary={saveSummary}
+          onAdventure={startAdventure}
+          onFreeBattle={() => startFreeBattle(false)}
+          onMultiplayer={() => startFreeBattle(true)}
+          onSelectCharacter={() => {
+            setSelectReturn('title');
+            setScene('select');
+          }}
+          onPrologue={() => setPrologueOpen(true)}
+        />
+      )}
+
+      {scene === 'select' && (
+        <CharacterSelect
+          characterId={characterId}
+          onConfirm={(id) => {
+            setCharacterId(id);
+            saveCharacter(id);
+            setScene(selectReturn);
+          }}
+          onCancel={() => setScene(selectReturn)}
+        />
+      )}
+
+      {scene === 'overworld' && adventure && (
+        <Overworld
+          key={owEntry.key}
+          characterId={characterId}
+          playerName={playerName}
+          initial={adventure}
+          notice={owEntry.notice}
+          reduceMotion={reduceMotion}
+          onEncounter={handleEncounter}
+          onSave={handleOverworldSave}
+          onExit={(st) => {
+            setAdventure(st);
+            setScene('title');
+          }}
         />
       )}
 
@@ -888,8 +1108,8 @@ export default function App() {
 
       <div
         className="hud-safe-layer"
-        aria-hidden={isModalTop || prologueOpen ? true : undefined}
-        inert={isModalTop || prologueOpen || !!cinematic || undefined}
+        aria-hidden={isModalTop || prologueOpen || scene !== 'battle' ? true : undefined}
+        inert={isModalTop || prologueOpen || !!cinematic || scene !== 'battle' || undefined}
       >
         {/* 左上：標題 + 關卡 + 分數 */}
         <div className="hud-top-left">
@@ -942,6 +1162,7 @@ export default function App() {
 
         {/* 頂部置中：首領狀態窗 */}
         <BossBar battle={battle} />
+        {battle.playerDown && battle.phase === 'fighting' && <SpectatePanel players={room?.players ?? []} selfId={mpClientId} />}
 
         {/* 右上：感測器 / 多人 / 選單 */}
         <div className="hud-top-right">
@@ -1274,7 +1495,7 @@ export default function App() {
           <canvas ref={camCanvasRef} className="cam-overlay" />
         </div>
 
-        <GameOverScreen {...phaseProps} />
+        {scene === 'battle' && <GameOverScreen {...phaseProps} />}
       </div>
 
       {activeModal !== 'none' && (

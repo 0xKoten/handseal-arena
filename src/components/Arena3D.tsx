@@ -22,7 +22,9 @@ import {
   type MageRig3D,
 } from '../three/models';
 import { buildCustomGlbBossRig, type CustomBossRig3D } from '../three/bossLoader';
-import { HeadspinAvatar, loadHeadspinTemplate, type AvatarMode } from '../three/headspinAvatar';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { DanceAvatar, loadCharacterTemplate, type AvatarMode } from '../three/danceAvatar';
+import { isCharacterId, type CharacterId } from '../data/characters';
 import {
   ELEMENT_HEX,
   RetroShader,
@@ -48,11 +50,21 @@ interface Arena3DProps {
   reduceMotion?: boolean;
   /** 獲勝轉場：'closeup' 時首領跪地、鏡頭切特寫 */
   cinematicShotRef?: MutableRefObject<'none' | 'closeup'>;
+  /** false 時暫停渲染與戰鬥模擬（主畫面 / 地圖探索時不佔 GPU） */
+  active?: boolean;
+  /** 玩家選擇的法師 */
+  characterId?: CharacterId;
 }
 
 // Semicircle positions for up to 3 remote co-op teammates flanking the local player at (0, 0, 5.2)
 // 本機玩家站在左前方（畫面左下，不會被底部戰鬥框擋住）；隊友依序排在右前、左右兩翼
 const LOCAL_SPOT: [number, number] = [-4.2, 3.6];
+/** 隊友相對本機法師站位的倍率 / 前後位移（x 乘上本機 x、z 加上位移） */
+const MATE_OFFSETS: Array<[number, number]> = [
+  [-0.95, -4.4],
+  [0.7, -6.0],
+  [-0.7, -6.0],
+];
 const TEAMMATE_SPOTS: Array<[number, number]> = [
   [4.2, 3.6],
   [-6.6, 1.4],
@@ -192,6 +204,8 @@ export function Arena3D({
   localPlayerColor,
   reduceMotion = false,
   cinematicShotRef,
+  active = true,
+  characterId = 'headspin',
 }: Arena3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hudCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -203,6 +217,10 @@ export function Arena3D({
   reduceMotionRef.current = reduceMotion;
   const cineShotHolder = useRef(cinematicShotRef);
   cineShotHolder.current = cinematicShotRef;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const characterRef = useRef<CharacterId>(characterId);
+  characterRef.current = characterId;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -226,6 +244,9 @@ export function Arena3D({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.92;
     renderer.domElement.className = 'arena-webgl-canvas';
+    // 正式版不做同步的著色器錯誤檢查（會讓每次編譯都卡住主執行緒）
+    renderer.debug.checkShaderErrors = import.meta.env.DEV;
+
     container.insertBefore(renderer.domElement, hudCanvas);
 
     // ---- Scene, Studio IBL Environment Reflections, Crimson-Gold Twilight Sky & Fog ----
@@ -233,6 +254,7 @@ export function Arena3D({
     const bgHex = theme === 'dark' ? 0x100918 : 0x140c1f;
     scene.background = new THREE.Color(bgHex);
     scene.fog = new THREE.FogExp2(0x140b1d, 0.017);
+    if (import.meta.env.DEV) Object.assign(window, { __hsRenderer: renderer, __hsScene: scene });
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
@@ -264,6 +286,32 @@ export function Arena3D({
     composer.addPass(new OutputPass());
     const retroPass = new ShaderPass(RetroShader);
     composer.addPass(retroPass);
+
+    /**
+     * 預先編譯著色器：暫時讓隱藏物件可見，並以「後製管線的離屏緩衝」為目標編譯——
+     * 場景實際畫進那裡（不做色調映射、線性色彩），用螢幕當目標會編出用不到的版本。
+     */
+    const prewarmShaders = () => {
+      const hidden: THREE.Object3D[] = [];
+      scene.traverse((o) => {
+        if (!o.visible && !(o as THREE.Light).isLight) {
+          hidden.push(o);
+          o.visible = true;
+        }
+      });
+      const prevTarget = renderer.getRenderTarget();
+      try {
+        renderer.setRenderTarget(composer.readBuffer);
+        renderer.compile(scene, camera);
+      } catch (err) {
+        console.warn('[Arena3D] shader prewarm failed', err);
+      } finally {
+        renderer.setRenderTarget(prevTarget);
+        hidden.forEach((o) => {
+          o.visible = false;
+        });
+      }
+    };
 
     // ---- GPU 粒子特效系統 ----
     const vfx = new VfxSystem(scene);
@@ -609,26 +657,50 @@ export function Arena3D({
     let snapCineCamera = false;
     let cineSince = 0;
 
-    // ---- 玩家角色：headspin.glb（載入失敗時保留原本的法師） ----
-    let avatarTemplate: Awaited<ReturnType<typeof loadHeadspinTemplate>> | null = null;
-    let localAvatar: HeadspinAvatar | null = null;
-    let prevAvatarCastAt = engine.getVisualState().lastCastAt;
-    const teammateAvatars = new Map<string, HeadspinAvatar>();
-    const attachAvatar = (rig: MageRig3D): HeadspinAvatar | null => {
-      if (!avatarTemplate) return null;
-      const av = new HeadspinAvatar(avatarTemplate);
-      if (!av.loaded) return null;
-      rig.body.visible = false; // 保留 root 上的護盾罩、法印珠、腳下色環
-      rig.root.add(av.object);
-      return av;
+    // ---- 玩家角色（頭轉 / 青海搖 / 科目三）：選了哪位才下載哪位，切換時即時換上 ----
+    const loadedTemplates = new Map<CharacterId, GLTF>();
+    const pendingTemplates = new Set<CharacterId>();
+    const failedTemplates = new Set<CharacterId>();
+    let prewarmQueued = false;
+    const requestTemplate = (id: CharacterId) => {
+      if (loadedTemplates.has(id) || pendingTemplates.has(id) || failedTemplates.has(id)) return;
+      pendingTemplates.add(id);
+      loadCharacterTemplate(id)
+        .then((gltf) => {
+          pendingTemplates.delete(id);
+          if (disposed) return;
+          loadedTemplates.set(id, gltf);
+        })
+        .catch((err) => {
+          pendingTemplates.delete(id);
+          failedTemplates.add(id);
+          console.warn(`[Arena3D] 角色模型 ${id} 載入失敗，保留法師模型：`, err);
+        });
     };
-    loadHeadspinTemplate()
-      .then((gltf) => {
-        if (disposed) return;
-        avatarTemplate = gltf;
-        localAvatar = attachAvatar(localMage);
-      })
-      .catch((err) => console.warn('[Arena3D] headspin.glb 載入失敗，保留法師模型：', err));
+    /** 回傳應顯示的角色：新模型還沒下載好就先保留舊的，下載好再換 */
+    const syncAvatar = (rig: MageRig3D, current: DanceAvatar | null, want: CharacterId): DanceAvatar | null => {
+      if (current && current.character.id === want) return current;
+      const tpl = loadedTemplates.get(want);
+      if (!tpl) {
+        requestTemplate(want);
+        return current;
+      }
+      const next = new DanceAvatar(tpl, want);
+      if (!next.loaded) return current;
+      current?.dispose();
+      rig.body.visible = false; // 保留 root 上的護盾罩、法印珠、腳下色環
+      rig.root.add(next.object);
+      prewarmQueued = true;
+      return next;
+    };
+    let localAvatar: DanceAvatar | null = null;
+    let prevAvatarCastAt = engine.getVisualState().lastCastAt;
+    const teammateAvatars = new Map<string, DanceAvatar>();
+    /** 房間座位 → 隊友 id（隊友的法術要從他本人站的位置射出、並讓他做出攻擊動作） */
+    const slotOwner = new Map<number, string>();
+    const mateTarget = new THREE.Vector3();
+    const mateCastAt = new Map<string, number>();
+    requestTemplate(characterRef.current);
     const bossPos = new THREE.Vector3(0, 0, -5.0);
     const bossVel = new THREE.Vector3(0, 0, 0);
     const bossTarget = new THREE.Vector3(0, 0, -5.0);
@@ -669,6 +741,7 @@ export function Arena3D({
           customBossRig = rig;
           customBossRig.root.position.copy(bossPos);
           scene.add(customBossRig.root);
+          prewarmShaders();
         })
         .catch((err) => {
           customBossLoading = false;
@@ -828,11 +901,17 @@ export function Arena3D({
     const hudCtx = hudCanvas.getContext('2d')!;
 
     const animate = (now: number) => {
+      if (!activeRef.current) {
+        // 不在畫面上：不渲染、不推進戰鬥，只等待重新啟用
+        lastNow = now;
+        rafId = requestAnimationFrame(animate);
+        return;
+      }
       const dt = Math.min(0.06, Math.max(0.001, (now - lastNow) / 1000));
       lastNow = now;
       engine.tick(dt);
 
-      const snap = engine.getSnapshot();
+      const snap = engine.peekSnapshot();
       const vis = engine.getVisualState();
       const boss = BOSSES[snap.bossIndex] || BOSSES[0];
       const handData = handRef.current;
@@ -888,6 +967,12 @@ export function Arena3D({
       let lookX = 0;
       let lookY = (isThird ? 2.35 : 2.45) + bossPos.y * 0.42;
       let lookZ = -4.5;
+      if (snap.playerDown && snap.phase === 'fighting') {
+        // 觀戰：鏡頭拉遠拉高，緩緩左右巡視還在奮戰的隊友
+        desiredCamX += Math.sin(vis.time * 0.32) * 3.4;
+        desiredCamY += 1.1;
+        desiredCamZ += 2.2;
+      }
       if (cineActive) {
         // 稍微從左前方、略高的角度拍跪著的首領，緩慢推近
         const push = Math.min(1.4, (vis.time - cineSince) * 0.1);
@@ -962,10 +1047,15 @@ export function Arena3D({
       }
 
       // 玩家角色：施法時頭轉、奧義完整頭轉、非戰鬥時循環頭轉
+      localAvatar = syncAvatar(localMage, localAvatar, characterRef.current);
+      if (prewarmQueued) {
+        prewarmQueued = false;
+        prewarmShaders();
+      }
       const avatarMode: AvatarMode = snap.phase === 'fighting' ? 'battle' : snap.phase === 'defeat' ? 'defeat' : 'showcase';
       if (vis.lastCastAt !== prevAvatarCastAt) {
         prevAvatarCastAt = vis.lastCastAt;
-        if (snap.phase === 'fighting') localAvatar?.burstSpin(vis.ultBeam > 0.5 ? 'ult' : 'cast');
+        if (snap.phase === 'fighting') localAvatar?.burstDance(vis.ultBeam > 0.5 ? 'ult' : 'cast');
       }
       // 半側身：一半面向首領、一半朝向鏡頭，看得到照片側臉（root 正面是 -Z）
       tmpVec.set(bossPos.x - localMagePos.x, 0, bossPos.z - localMagePos.z).normalize().multiplyScalar(0.55);
@@ -979,7 +1069,7 @@ export function Arena3D({
       if (localAvatar && isThird) {
         localAvatar.update(dt, {
           time: vis.time,
-          mode: avatarMode,
+          mode: snap.playerDown ? 'defeat' : avatarMode,
           castKick: cp,
           guarding: snap.guarding || snap.playerReflect || vis.parryFlash > 0.05,
           hit: vis.playerFlash,
@@ -1074,8 +1164,10 @@ export function Arena3D({
       const wCss = container.clientWidth || 640;
       const hCss = container.clientHeight || 360;
 
+      slotOwner.clear();
       mates.forEach((mate, idx) => {
         presentIds.add(mate.id);
+        slotOwner.set(mate.slot, mate.id);
         let entry = teammateRigs.get(mate.id);
         if (!entry) {
           const rig = buildMageRig(mate.color);
@@ -1091,18 +1183,22 @@ export function Arena3D({
         }
 
         const r = entry.rig;
-        let mateAvatar = teammateAvatars.get(mate.id);
-        if (!mateAvatar && avatarTemplate) {
-          const av = attachAvatar(r);
-          if (av) {
-            teammateAvatars.set(mate.id, av);
-            mateAvatar = av;
-          }
+        // 隊友站位跟著本機法師的版面位置走：第一位在右側對稱、稍微後退（避開右下角鏡頭畫面），其餘再往後排
+        const off = MATE_OFFSETS[idx];
+        if (off) {
+          mateTarget.set(localMageTarget.x * off[0], 0, localMageTarget.z + off[1]);
+          entry.worldPos.lerp(mateTarget, Math.min(1, dt * 4));
+          r.root.position.copy(entry.worldPos);
+          r.root.lookAt(bossPos.x, 0, bossPos.z);
+          r.root.rotateY(Math.PI);
         }
+        const mateAvatar = syncAvatar(r, teammateAvatars.get(mate.id) ?? null, isCharacterId(mate.avatar) ? mate.avatar : 'headspin');
+        if (mateAvatar) teammateAvatars.set(mate.id, mateAvatar);
+        const kickAge = vis.time - (mateCastAt.get(mate.id) ?? -9);
         mateAvatar?.update(dt, {
           time: vis.time + idx * 0.7,
-          mode: avatarMode,
-          castKick: 0,
+          mode: mate.down ? 'defeat' : avatarMode,
+          castKick: kickAge < 0.55 ? 1 - kickAge / 0.55 : 0,
           guarding: mate.guarding,
           hit: 0,
         });
@@ -1848,8 +1944,17 @@ export function Arena3D({
           // 發射瞬間的手部噴發
           if (!fromBoss) {
             if (proj.fromSlot !== undefined) {
+              const ownerId = slotOwner.get(proj.fromSlot);
+              const owner = ownerId ? teammateRigs.get(ownerId) : undefined;
               const spot = TEAMMATE_SPOTS[proj.fromSlot % TEAMMATE_SPOTS.length];
-              vfx.castRelease(tmpVec.set(spot[0], 1.7, spot[1]), bossCenterWorld, proj.element, isUlt);
+              if (owner) tmpVec.set(owner.worldPos.x, 1.7, owner.worldPos.z);
+              else tmpVec.set(spot[0], 1.7, spot[1]);
+              vfx.castRelease(tmpVec, bossCenterWorld, proj.element, isUlt);
+              // 隊友出手：跳一段招牌舞步、雙手前推
+              if (ownerId) {
+                teammateAvatars.get(ownerId)?.burstDance(isUlt ? 'ult' : 'cast');
+                mateCastAt.set(ownerId, vis.time);
+              }
             } else {
               vfx.castRelease(handsAnchor.position, bossCenterWorld, proj.element, isUlt);
             }
@@ -1865,10 +1970,12 @@ export function Arena3D({
           syPos = bossPos.y + bossCoreY;
           szPos = bossPos.z + 0.8;
         } else if (proj.fromSlot !== undefined) {
+          const ownerId = slotOwner.get(proj.fromSlot);
+          const owner = ownerId ? teammateRigs.get(ownerId) : undefined;
           const spot = TEAMMATE_SPOTS[proj.fromSlot % TEAMMATE_SPOTS.length];
-          sxPos = spot[0];
+          sxPos = owner ? owner.worldPos.x : spot[0];
           syPos = 1.7;
-          szPos = spot[1];
+          szPos = owner ? owner.worldPos.z : spot[1];
         }
 
         const txPos = fromBoss ? 0 : proj.targetX !== undefined ? proj.targetX : bossPos.x;
@@ -2278,6 +2385,9 @@ export function Arena3D({
       hudCtx.restore();
       rafId = requestAnimationFrame(animate);
     };
+
+    // 預先編譯所有著色器（包含平常隱藏的光束、預警圈、護盾等），避免第一次出招時卡頓
+    prewarmShaders();
 
     rafId = requestAnimationFrame(animate);
 

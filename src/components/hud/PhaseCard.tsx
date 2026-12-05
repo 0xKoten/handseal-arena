@@ -61,9 +61,10 @@ interface PhaseProps {
   onRetry: () => void;
   onRestartAll: () => void;
   onOpenGrimoire: (anchor: HTMLElement) => void;
-  /** 重看開場序章 */
-  onOpenPrologue?: () => void;
   playerName?: string;
+  /** 冒險模式：離開戰鬥回到地圖；自由模式：回主畫面 */
+  adventure?: boolean;
+  onLeave?: () => void;
 }
 
 const WAIT_LABEL = '等待房主……';
@@ -87,9 +88,11 @@ export function PhasePanel({
   onNext,
   onRestartAll,
   onOpenGrimoire,
-  onOpenPrologue,
   playerName = '',
+  adventure = false,
+  onLeave,
 }: PhaseProps) {
+  const leave: MenuOption[] = onLeave ? [{ label: adventure ? '返回地圖' : '返回主畫面', onSelect: onLeave }] : [];
   const boss = BOSSES[battle.bossIndex] || BOSSES[0];
   const [act, title] = splitChapter(boss.chapterZh);
 
@@ -114,7 +117,7 @@ export function PhasePanel({
               disabled: isGuest,
             },
             { label: '手勢魔導書', onSelect: onOpenGrimoire },
-            ...(onOpenPrologue ? [{ label: '重看序章', onSelect: onOpenPrologue }] : []),
+            ...leave,
           ]}
         />
       </div>
@@ -129,7 +132,11 @@ export function PhasePanel({
         </h1>
         <Typed key={`clear-${battle.bossIndex}`} text={`* ${boss.clearEpilogue}`} instant={reduceMotion} className="phase-story" />
         <p className="phase-stats">{statsLine(battle)}</p>
-        <UtMenu options={[{ label: isGuest ? WAIT_LABEL : '前往下一幕', onSelect: onNext, disabled: isGuest }]} />
+        <UtMenu
+          options={
+            adventure ? leave : [{ label: isGuest ? WAIT_LABEL : '前往下一幕', onSelect: onNext, disabled: isGuest }, ...leave]
+          }
+        />
       </div>
     );
   }
@@ -149,8 +156,9 @@ export function PhasePanel({
         <p className="phase-stats">{statsLine(battle)}</p>
         <UtMenu
           options={[
-            { label: isGuest ? WAIT_LABEL : '從第一幕再戰', onSelect: onRestartAll, disabled: isGuest },
+            ...(adventure ? [] : [{ label: isGuest ? WAIT_LABEL : '從第一幕再戰', onSelect: onRestartAll, disabled: isGuest }]),
             { label: '保存獎狀 PNG', onSelect: () => void downloadCertificate(playerName) },
+            ...leave,
           ]}
         />
       </div>
@@ -161,7 +169,7 @@ export function PhasePanel({
 }
 
 /** 落敗：全黑 GAME OVER 畫面 */
-export function GameOverScreen({ battle, isGuest, reduceMotion, onRetry, onOpenGrimoire }: PhaseProps) {
+export function GameOverScreen({ battle, isGuest, reduceMotion, onRetry, onOpenGrimoire, adventure = false, onLeave }: PhaseProps) {
   if (battle.phase !== 'defeat') return null;
   return (
     <div className="phase-gameover" role="dialog" aria-labelledby="gameover-title">
@@ -183,6 +191,7 @@ export function GameOverScreen({ battle, isGuest, reduceMotion, onRetry, onOpenG
           options={[
             { label: isGuest ? WAIT_LABEL : '重新挑戰本幕', onSelect: onRetry, disabled: isGuest },
             { label: '複習手勢', onSelect: onOpenGrimoire },
+            ...(onLeave ? [{ label: adventure ? '返回地圖' : '返回主畫面', onSelect: onLeave }] : []),
           ]}
         />
       </section>

@@ -44,6 +44,9 @@ function randomRoomCode() {
   return rooms.has(code) ? randomRoomCode() : code;
 }
 
+// 可選的法師（玩家狀態裡帶上來；其他值一律忽略）
+const AVATARS = new Set(['headspin', 'qinghai', 'kemusan']);
+
 function serializeRoom(room) {
   return {
     code: room.code,
@@ -64,6 +67,8 @@ function serializeRoom(room) {
       sealQueue: p.sealQueue,
       activeSeal: p.activeSeal,
       totalDamage: p.totalDamage,
+      avatar: p.avatar || 'headspin',
+      down: Boolean(p.down),
     })),
   };
 }
@@ -193,6 +198,8 @@ function handleClientMessage(client, msg) {
     if (Array.isArray(msg.sealQueue)) player.sealQueue = msg.sealQueue.slice(0, 3);
     if (msg.activeSeal !== undefined) player.activeSeal = msg.activeSeal;
     if (typeof msg.totalDamage === 'number') player.totalDamage = msg.totalDamage;
+    if (typeof msg.avatar === 'string' && AVATARS.has(msg.avatar)) player.avatar = msg.avatar;
+    if (typeof msg.down === 'boolean') player.down = msg.down;
     broadcastRoom(room, { type: 'room_update', room: serializeRoom(room) });
     return;
   }

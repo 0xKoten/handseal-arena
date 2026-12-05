@@ -80,10 +80,22 @@ export function preloadBossGltf(
  * - Exposes native 30-channel DoubleAwardVictory AnimationClip via setAwardClipTime(sec)
  * - Exposes all humanoid joints + rest pose for athletic running, aerial flight, blink & stagger!
  */
-export async function buildCustomGlbBossRig(stageIndex: number): Promise<CustomBossRig3D> {
+/** 另外載入一份獨立的首領模型（不跟戰鬥畫面共用同一個物件，例如地圖像素圖烘焙用） */
+export function loadPrivateBossGltf(): Promise<{ scene: THREE.Group; animations: THREE.AnimationClip[] }> {
+  return new GLTFLoader().loadAsync(BOSS_GLB_URL).then((g) => ({ scene: g.scene, animations: g.animations }));
+}
+
+/**
+ * 注意：預設使用共用的模型物件——同一時間只能有一個 rig 掛著它。
+ * 需要第二份（例如離屏烘焙）時請傳入 loadPrivateBossGltf() 的結果。
+ */
+export async function buildCustomGlbBossRig(
+  stageIndex: number,
+  privateGltf?: { scene: THREE.Group; animations: THREE.AnimationClip[] }
+): Promise<CustomBossRig3D> {
   const boss = BOSSES[stageIndex] || BOSSES[0];
   const mainColor = new THREE.Color(boss.color);
-  const gltf = await preloadBossGltf(BOSS_GLB_URL);
+  const gltf = privateGltf ?? (await preloadBossGltf(BOSS_GLB_URL));
 
   const root = new THREE.Group();
   const body = new THREE.Group();

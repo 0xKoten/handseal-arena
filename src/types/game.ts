@@ -215,6 +215,8 @@ export interface BattleSnapshot {
   lastSpellName: string | null;
   lastVoiceMult: number;
   combatLog: CombatLogEntry[];
+  /** 多人連線中倒下 → 觀戰（不能行動、不再受傷），直到過關或全員倒下 */
+  playerDown: boolean;
 }
 
 export interface RoomPlayer {
@@ -230,6 +232,10 @@ export interface RoomPlayer {
   sealQueue: SealId[];
   activeSeal: SealId | null;
   totalDamage: number;
+  /** 選擇的法師（舊版伺服器沒有這個欄位） */
+  avatar?: string;
+  /** 已倒下、正在觀戰 */
+  down?: boolean;
 }
 
 export interface RoomState {

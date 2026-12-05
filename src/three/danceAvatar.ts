@@ -1,18 +1,19 @@
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { getCharacter, type CharacterId, type MageCharacter } from '../data/characters';
 
 /**
- * 玩家角色：headspin.glb（照片頭像 b-boy，19 骨人形 T-pose + 3.88 秒頭轉動作 BreakdanceHeadspin）。
- * - 戰鬥待機：以骨骼程式擺出 toprock 站姿（呼吸 + 彈跳），蓄力時雙手前推
- * - 施法：播放一段頭轉（第一圈 0.36–1.15s，1.5 倍速）
- * - 奧義：完整頭轉一次
- * - 準備 / 過關 / 全破：循環頭轉
+ * 玩家角色（頭轉 / 青海搖 / 科目三）：三個 GLB 共用同一套 19 骨人形骨架，各帶一段舞步動畫。
+ * - 戰鬥待機：以骨骼程式擺出站姿（呼吸 + 彈跳），蓄力時雙手前推
+ * - 施法：播放舞步中最有力的一小段；奧義：完整跳一遍
+ * - 準備 / 過關 / 全破：循環跳舞
  * - 格擋：雙拳護臉；落敗：跪倒
- * 站姿與頭轉之間用逐骨 slerp 混合，切換平順。
+ * 站姿與舞步之間用逐骨 slerp 混合，切換平順。
+ * 模型只在第一次用到時下載（選了哪位才載哪位）。
  */
 
-const BONE_NAMES = [
+export const BONE_NAMES = [
   'Hips',
   'Spine',
   'Chest',
@@ -33,22 +34,21 @@ const BONE_NAMES = [
   'RightShin',
   'RightFoot',
 ] as const;
-type BoneName = (typeof BONE_NAMES)[number];
+export type BoneName = (typeof BONE_NAMES)[number];
 
-const MODEL_HEIGHT = 1.737;
-const HIPS_REST_Y = 0.92;
+const templates = new Map<CharacterId, Promise<GLTF>>();
 
-let templatePromise: Promise<GLTF> | null = null;
-
-/** 只下載一次，之後每位玩家都從同一份模板複製骨架 */
-export function loadHeadspinTemplate(url = './models/headspin.glb'): Promise<GLTF> {
-  if (!templatePromise) {
-    templatePromise = new GLTFLoader().loadAsync(url).catch((err) => {
-      templatePromise = null;
+/** 每位角色只下載一次，之後都從同一份模板複製骨架 */
+export function loadCharacterTemplate(id: CharacterId): Promise<GLTF> {
+  let p = templates.get(id);
+  if (!p) {
+    p = new GLTFLoader().loadAsync(getCharacter(id).url).catch((err) => {
+      templates.delete(id);
       throw err;
     });
+    templates.set(id, p);
   }
-  return templatePromise;
+  return p;
 }
 
 export type AvatarMode = 'battle' | 'showcase' | 'defeat';
@@ -66,10 +66,27 @@ export interface AvatarPoseInput {
 const _euler = new THREE.Euler(0, 0, 0, 'XYZ');
 const _q = new THREE.Quaternion();
 const _clipHips = new THREE.Vector3();
+const _box = new THREE.Box3();
 
-export class HeadspinAvatar {
+/** 量測 T-pose 模型高度（不同角色身高不同，統一縮放到同一個顯示高度） */
+function measureHeight(model: THREE.Object3D): number {
+  model.updateMatrixWorld(true);
+  _box.setFromObject(model);
+  const h = _box.max.y - _box.min.y;
+  return Number.isFinite(h) && h > 0.2 ? h : 1.74;
+}
+
+/** 直接把骨頭設成某個尤拉角（骨架是全單位旋轉的 T-pose） */
+export function setBoneEuler(bone: THREE.Bone | undefined, rx: number, ry: number, rz: number) {
+  if (!bone) return;
+  _euler.set(rx, ry, rz, 'XYZ');
+  bone.quaternion.setFromEuler(_euler);
+}
+
+export class DanceAvatar {
   /** 掛到法師 root 底下（root 的前方是 -Z） */
   readonly object = new THREE.Group();
+  readonly character: MageCharacter;
   private model: THREE.Object3D;
   private mixer: THREE.AnimationMixer;
   private action: THREE.AnimationAction | null = null;
@@ -78,16 +95,18 @@ export class HeadspinAvatar {
   private boneList: THREE.Bone[] = [];
   private idleQ: THREE.Quaternion[] = [];
   private hipsIdle = new THREE.Vector3();
-  private spinWeight = 0;
-  private spinT = 0;
+  private hipsRestY = 0.92;
+  private danceWeight = 0;
+  private danceT = 0;
   private burst: { end: number; speed: number } | null = null;
 
-  constructor(gltf: GLTF, height = 1.9) {
+  constructor(gltf: GLTF, characterId: CharacterId, height = 1.9) {
+    this.character = getCharacter(characterId);
     this.model = cloneSkinned(gltf.scene);
     this.model.traverse((o) => {
       if ((o as THREE.Mesh).isMesh) o.frustumCulled = false;
     });
-    this.model.scale.setScalar(height / MODEL_HEIGHT);
+    this.model.scale.setScalar(height / measureHeight(this.model));
     // glTF 正面是 +Z；法師 root 的正面是 -Z（面向首領）
     this.model.rotation.y = Math.PI;
     this.object.add(this.model);
@@ -100,9 +119,10 @@ export class HeadspinAvatar {
         this.idleQ.push(new THREE.Quaternion());
       }
     }
+    if (this.bones.Hips) this.hipsRestY = this.bones.Hips.position.y;
 
     this.mixer = new THREE.AnimationMixer(this.model);
-    const clip = gltf.animations.find((a) => a.name === 'BreakdanceHeadspin') ?? gltf.animations[0];
+    const clip = gltf.animations.find((a) => a.name === this.character.clip) ?? gltf.animations[0];
     if (clip) {
       this.action = this.mixer.clipAction(clip);
       this.action.play();
@@ -114,23 +134,21 @@ export class HeadspinAvatar {
     return this.boneList.length > 0;
   }
 
-  /** 施法時頭轉一下；奧義時完整轉一輪 */
-  burstSpin(kind: 'cast' | 'ult') {
+  /** 施法時跳一小段招牌動作；奧義時完整跳一遍 */
+  burstDance(kind: 'cast' | 'ult') {
     if (!this.action) return;
     if (kind === 'ult') {
-      this.spinT = 0;
-      this.burst = { end: this.duration, speed: 1.25 };
+      this.danceT = 0;
+      this.burst = { end: this.duration, speed: this.character.ultSpeed };
     } else {
-      this.spinT = 0.36;
-      this.burst = { end: 1.15, speed: 1.5 };
+      const c = this.character.cast;
+      this.danceT = c.start;
+      this.burst = { end: Math.min(c.end, this.duration), speed: c.speed };
     }
   }
 
   private set(name: BoneName, rx: number, ry: number, rz: number) {
-    const b = this.bones[name];
-    if (!b) return;
-    _euler.set(rx, ry, rz, 'XYZ');
-    b.quaternion.setFromEuler(_euler);
+    setBoneEuler(this.bones[name], rx, ry, rz);
   }
 
   /** 骨架是全單位旋轉的 T-pose：左臂沿 +X、右臂沿 -X、腿沿 -Y，正面 +Z */
@@ -139,9 +157,10 @@ export class HeadspinAvatar {
     const breathe = Math.sin(t * 2.4);
     const bounce = Math.abs(Math.sin(t * 3.2));
     const hips = this.bones.Hips;
+    const restY = this.hipsRestY;
 
     if (p.mode === 'defeat') {
-      if (hips) hips.position.set(0, 0.42, 0);
+      if (hips) hips.position.set(0, restY * 0.46, 0);
       this.set('Hips', 0, 0, 0);
       this.set('Spine', 0.7, 0, 0);
       this.set('Chest', 0.2, 0, 0);
@@ -168,7 +187,7 @@ export class HeadspinAvatar {
     const kick = Math.max(0, Math.min(1, p.castKick)) * (1 - guard);
     const hit = Math.max(0, Math.min(1, p.hit));
 
-    if (hips) hips.position.set(0, HIPS_REST_Y - 0.035 * bounce - 0.06 * guard, 0);
+    if (hips) hips.position.set(0, restY - 0.035 * bounce - 0.06 * guard, 0);
     this.set('Hips', 0, Math.sin(t * 1.6) * 0.06, 0);
     this.set('Spine', 0.05 + breathe * 0.02 + guard * 0.18 - hit * 0.25, 0, 0);
     this.set('Chest', 0.03 + kick * 0.1, 0, 0);
@@ -189,7 +208,7 @@ export class HeadspinAvatar {
     this.set('LeftHand', 0, 0, 0);
     this.set('RightHand', 0, 0, 0);
 
-    // 腿：b-boy toprock 小彈跳
+    // 腿：小彈跳
     this.set('LeftThigh', -0.06 - 0.16 * bounce - 0.2 * guard, 0, 0.1);
     this.set('RightThigh', -0.06 - 0.16 * bounce - 0.2 * guard, 0, -0.1);
     this.set('LeftShin', 0.1 + 0.3 * bounce + 0.35 * guard, 0, 0);
@@ -201,30 +220,30 @@ export class HeadspinAvatar {
   update(dt: number, p: AvatarPoseInput) {
     if (!this.loaded) return;
 
-    // 1. 頭轉時間軸
+    // 1. 舞步時間軸
     if (p.mode === 'showcase' && this.action) {
       this.burst = null;
-      this.spinT = (this.spinT + dt) % Math.max(0.1, this.duration);
+      this.danceT = (this.danceT + dt) % Math.max(0.1, this.duration);
     } else if (this.burst) {
-      this.spinT += dt * this.burst.speed;
-      if (this.spinT >= this.burst.end) {
-        this.spinT = this.burst.end;
+      this.danceT += dt * this.burst.speed;
+      if (this.danceT >= this.burst.end) {
+        this.danceT = this.burst.end;
         this.burst = null;
       }
     }
-    const wantSpin = Boolean(this.action) && (p.mode === 'showcase' || this.burst !== null);
-    this.spinWeight += ((wantSpin ? 1 : 0) - this.spinWeight) * Math.min(1, dt * 14);
+    const wantDance = Boolean(this.action) && (p.mode === 'showcase' || this.burst !== null);
+    this.danceWeight += ((wantDance ? 1 : 0) - this.danceWeight) * Math.min(1, dt * 14);
 
     // 2. 站姿（程式擺骨）
     this.applyIdle(p);
 
-    // 3. 疊上頭轉動作：逐骨 slerp（weight 0 = 站姿，1 = 頭轉）
-    const w = this.spinWeight;
+    // 3. 疊上舞步：逐骨 slerp（weight 0 = 站姿，1 = 舞步）
+    const w = this.danceWeight;
     if (w > 0.002 && this.action) {
       const hips = this.bones.Hips;
       this.boneList.forEach((b, i) => this.idleQ[i].copy(b.quaternion));
       if (hips) this.hipsIdle.copy(hips.position);
-      this.action.time = this.spinT;
+      this.action.time = this.danceT;
       this.mixer.update(0);
       this.boneList.forEach((b, i) => {
         _q.copy(this.idleQ[i]).slerp(b.quaternion, w);

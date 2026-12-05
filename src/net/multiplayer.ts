@@ -247,6 +247,8 @@ export class MultiplayerClient {
     sealQueue: SealId[];
     activeSeal: SealId | null;
     totalDamage: number;
+    avatar?: string;
+    down?: boolean;
   }) {
     this.send({ type: 'player_state', ...data });
   }
