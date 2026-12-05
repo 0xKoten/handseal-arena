@@ -1,0 +1,9 @@
+Sound effects in this folder are taken from UNDERTALE (c) 2015 Toby Fox.
+They are NOT covered by this project's license. All rights belong to their owner.
+Used here as a non-commercial fan tribute.
+
+Source: The Sounds Resource - "PC / Computer - Undertale - Miscellaneous - Sound Effects"
+Processing: trimmed trailing silence, downmixed to mono, resampled to 22.05 kHz.
+
+本資料夾音效取自 UNDERTALE（© 2015 Toby Fox），不屬於本專案授權範圍，
+僅作非商業同人致敬用途；版權歸原作者所有。

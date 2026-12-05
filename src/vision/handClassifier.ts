@@ -10,6 +10,10 @@ export interface ClassificationResult {
   fingerStates: FingerStates;
   pinchRatio: number;
   dualHandReady: boolean;
+  /** 主要手（判定手印的那隻）在 landmarks 陣列中的索引 */
+  primaryIndex: number;
+  /** 主要手掌心移動速度（每秒幾個手掌長，EMA 平滑）；> 門檻視為「在移動」不能結印 */
+  handSpeed: number;
 }
 
 interface SingleHandResult {
@@ -172,6 +176,8 @@ export function classifyHandLandmarks(
       fingerStates: emptyFingers,
       pinchRatio: 1,
       dualHandReady: false,
+      primaryIndex: 0,
+      handSpeed: 0,
     };
   }
 
@@ -197,12 +203,15 @@ export function classifyHandLandmarks(
     return 0;
   };
 
-  const sorted = [...results].sort((a, b) => {
-    const pDiff = sealPriority(b.seal) - sealPriority(a.seal);
-    if (pDiff !== 0) return pDiff;
-    return (b.confidence * 3 + b.palmScale) - (a.confidence * 3 + a.palmScale);
-  });
-  const primary = sorted[0];
+  const sorted = results
+    .map((r, idx) => ({ r, idx }))
+    .sort((a, b) => {
+      const pDiff = sealPriority(b.r.seal) - sealPriority(a.r.seal);
+      if (pDiff !== 0) return pDiff;
+      return (b.r.confidence * 3 + b.r.palmScale) - (a.r.confidence * 3 + a.r.palmScale);
+    });
+  const primary = sorted[0].r;
+  const primaryIndex = sorted[0].idx;
 
   const boostedConf =
     results.length >= 2 && results[0].seal && results[0].seal === results[1].seal
@@ -219,6 +228,8 @@ export function classifyHandLandmarks(
     fingerStates: primary.fingerStates,
     pinchRatio: primary.pinchRatio,
     dualHandReady: validPairs.length >= 2,
+    primaryIndex,
+    handSpeed: 0,
   };
 }
 
@@ -238,22 +249,78 @@ export class DualHandPartingTracker {
   private lastSeenTwoHandsMs = 0;
   private cooldownUntilMs = 0;
   private smoothProgress = 0;
+  /** 雙手在中間「停住」的起始時間；畫圈時雙手經過中間仍在移動，不會累積 */
+  private closeSinceMs = 0;
+  /** 最後一次雙手靠攏時的位置（雙手貼合被辨識成一隻手時用來補上膛） */
+  private lastClose: { leftX: number; rightX: number; gapX: number } | null = null;
+  /** 划開途中最後一次量到的進度，用於「手划出畫面」時判定完成 */
+  private lastSwipeFrac = 0;
+  private lastSwipeBilateral = false;
+  private prevPalms: Array<{ x: number; y: number }> | null = null;
+  private prevPalmMs = 0;
+  private palmSpeedEma = [0, 0];
 
-  update(
-    hands: LandmarkPoint[][],
-    nowMs: number
-  ): { armed: boolean; progress: number; triggered: boolean } {
+  /** 停住多久才上膛（約 1–2 幀；畫圈經過中間時速度 ≥ 6，根本不會「停住」） */
+  private static readonly DWELL_MS = 30;
+  /** 停住的速度上限（每秒手掌長）：畫圈經過中間約 6，自然合掌減速時會低於 3 */
+  private static readonly DWELL_SPEED = 3.2;
+  /** 上膛後必須在這段時間內完成划開 */
+  private static readonly SWIPE_WINDOW_MS = 1400;
+  /** 雙手貼合被當成一隻 / 短暫跟丟的容忍時間 */
+  private static readonly MERGE_GRACE_MS = 700;
+  private static readonly COOLDOWN_MS = 650;
+
+  private fire(nowMs: number) {
+    this.armed = false;
+    this.closeSinceMs = 0;
+    this.lastClose = null;
+    this.lastSwipeFrac = 0;
+    this.lastSwipeBilateral = false;
+    this.cooldownUntilMs = nowMs + DualHandPartingTracker.COOLDOWN_MS;
+    this.smoothProgress = 1;
+    return { armed: false, progress: 1, triggered: true };
+  }
+
+  /** 以上膛時的位置為基準，計算雙手各自往外移動多少、雙手間距增加多少 */
+  private measureSwipe(x0: number, x1: number, gapX: number, avgScale: number) {
+    const leftOutward = Math.max(0, this.armedLeftX - x0);
+    const rightOutward = Math.max(0, x1 - this.armedRightX);
+    const minSideMove = Math.max(0.032, avgScale * 0.22);
+    const deltaGapX = Math.max(0, gapX - this.minGapX);
+    const requiredDelta = Math.max(0.15, avgScale * 1.05);
+    this.lastSwipeFrac = deltaGapX / requiredDelta;
+    this.lastSwipeBilateral = leftOutward >= minSideMove && rightOutward >= minSideMove;
+    return { leftOutward, rightOutward, minSideMove, deltaGapX, requiredDelta };
+  }
+
+  update(hands: LandmarkPoint[][], nowMs: number): { armed: boolean; progress: number; triggered: boolean } {
     if (nowMs < this.cooldownUntilMs) {
       this.smoothProgress = Math.max(0, this.smoothProgress - 0.14);
       return { armed: false, progress: this.smoothProgress, triggered: false };
     }
 
     if (!hands || hands.length < 2 || hands[0].length < 21 || hands[1].length < 21) {
-      // Tolerate tiny <=110ms tracking flicker mid-swipe
-      if (this.armed && nowMs - this.lastSeenTwoHandsMs < 110) {
-        return { armed: true, progress: this.smoothProgress, triggered: false };
+      const sinceTwo = nowMs - this.lastSeenTwoHandsMs;
+      // 已經明顯往兩側拉開、手卻划出畫面（離鏡頭近時很常見）→ 直接算完成
+      if (this.armed && this.lastSwipeBilateral && this.lastSwipeFrac >= 0.5) {
+        return this.fire(nowMs);
+      }
+      // 雙手貼合（被辨識成一隻）或短暫跟丟：保留上膛狀態
+      if ((this.armed || this.lastClose) && sinceTwo < DualHandPartingTracker.MERGE_GRACE_MS) {
+        if (!this.armed && this.lastClose) {
+          // 靠攏中途雙手合併 = 確實合掌了，直接以合併前的位置上膛
+          this.armed = true;
+          this.minGapX = this.lastClose.gapX;
+          this.armedLeftX = this.lastClose.leftX;
+          this.armedRightX = this.lastClose.rightX;
+        }
+        this.armedAtMs = nowMs;
+        return { armed: true, progress: Math.max(this.smoothProgress, 0.18), triggered: false };
       }
       this.armed = false;
+      this.lastClose = null;
+      this.prevPalms = null;
+      this.closeSinceMs = 0;
       this.smoothProgress = Math.max(0, this.smoothProgress - 0.16);
       return { armed: false, progress: this.smoothProgress, triggered: false };
     }
@@ -273,21 +340,54 @@ export class DualHandPartingTracker {
     const gap2D = Math.hypot(gapX, gapY);
     const midX = (x0 + x1) * 0.5;
 
-    // Step 1: Both palms brought comfortably close together in front of chest (no overlap required!)
+    // 雙手掌心速度（EMA），以各自手掌長正規化
+    const dtSec = (nowMs - this.prevPalmMs) / 1000;
+    [h0, h1].forEach((h, i) => {
+      const prev = this.prevPalms?.[i];
+      const scale = i === 0 ? palmScale0 : palmScale1;
+      const inst = prev && dtSec > 0.004 && dtSec < 0.25 ? Math.hypot(h[9].x - prev.x, h[9].y - prev.y) / scale / dtSec : 0;
+      // 新一幀權重 0.75：合掌一停下來 1 幀內就能判定為「停住」
+      this.palmSpeedEma[i] = this.palmSpeedEma[i] * 0.25 + inst * 0.75;
+    });
+    this.prevPalms = [
+      { x: h0[9].x, y: h0[9].y },
+      { x: h1[9].x, y: h1[9].y },
+    ];
+    this.prevPalmMs = nowMs;
+    const handsStill = Math.max(this.palmSpeedEma[0], this.palmSpeedEma[1]) < DualHandPartingTracker.DWELL_SPEED;
+
+    // Step 1: 雙手靠攏在胸前（不需重疊；站偏一點也可以）
     const armThreshold2D = Math.max(0.24, avgScale * 1.85);
     const armThresholdX = Math.max(0.22, avgScale * 1.65);
     const isCloseCenter =
       gap2D <= armThreshold2D &&
       gapX <= armThresholdX &&
-      gapY <= Math.max(0.20, avgScale * 1.45) &&
-      midX >= 0.16 &&
-      midX <= 0.84;
+      gapY <= Math.max(0.2, avgScale * 1.45) &&
+      midX >= 0.08 &&
+      midX <= 0.92;
 
     if (isCloseCenter) {
+      this.lastClose = { leftX: x0, rightX: x1, gapX };
+      if (!this.armed && !handsStill) {
+        // 雙手靠近但還在移動（例如畫圈經過中間）：不開始計算停留
+        this.closeSinceMs = 0;
+        this.smoothProgress = Math.max(0, this.smoothProgress - 0.1);
+        return { armed: false, progress: this.smoothProgress, triggered: false };
+      }
+      if (this.closeSinceMs === 0) this.closeSinceMs = nowMs;
+      if (!this.armed && nowMs - this.closeSinceMs < DualHandPartingTracker.DWELL_MS) {
+        this.smoothProgress += (0.1 - this.smoothProgress) * 0.4;
+        return { armed: false, progress: this.smoothProgress, triggered: false };
+      }
       if (!this.armed || gapX < this.minGapX) {
         this.minGapX = gapX;
         this.armedLeftX = x0;
         this.armedRightX = x1;
+        this.lastSwipeFrac = 0;
+        this.lastSwipeBilateral = false;
+      } else {
+        // 已上膛、開始拉開但還在靠攏範圍內：也要記錄進度（站在畫面邊緣時，手可能在這階段就出框）
+        this.measureSwipe(x0, x1, gapX, avgScale);
       }
       this.armed = true;
       this.armedAtMs = nowMs;
@@ -295,24 +395,19 @@ export class DualHandPartingTracker {
       return { armed: true, progress: this.smoothProgress, triggered: false };
     }
 
+    this.closeSinceMs = 0;
+    this.lastClose = null;
     if (this.armed) {
-      const elapsed = nowMs - this.armedAtMs;
-      // Deliberate outward swipe window (1.05s)
-      if (elapsed > 1050) {
+      if (nowMs - this.armedAtMs > DualHandPartingTracker.SWIPE_WINDOW_MS) {
         this.armed = false;
         this.smoothProgress = 0;
         return { armed: false, progress: 0, triggered: false };
       }
 
-      // Verify both hands moved outward in opposite directions (prevents single-hand drop misfires!)
-      const leftOutward = Math.max(0, this.armedLeftX - x0);
-      const rightOutward = Math.max(0, x1 - this.armedRightX);
-      const minSideMove = Math.max(0.032, avgScale * 0.22);
+      // 兩隻手都要往外（左手往左、右手往右），單手放下不會誤觸
+      const { leftOutward, rightOutward, minSideMove, deltaGapX, requiredDelta } = this.measureSwipe(x0, x1, gapX, avgScale);
       const bilateralMove = Math.min(leftOutward, rightOutward);
-
-      const deltaGapX = Math.max(0, gapX - this.minGapX);
-      const requiredDelta = Math.max(0.15, avgScale * 1.05);
-      const requiredAbsGap = Math.max(0.25, avgScale * 1.70);
+      const requiredAbsGap = Math.max(0.25, avgScale * 1.7);
 
       const bilateralRatio = clamp01(bilateralMove / minSideMove);
       const rawProg = clamp01(0.18 + (deltaGapX / requiredDelta) * 0.82 * Math.max(0.35, bilateralRatio));
@@ -321,14 +416,10 @@ export class DualHandPartingTracker {
       if (
         deltaGapX >= requiredDelta &&
         gapX >= requiredAbsGap &&
-        leftOutward >= minSideMove &&
-        rightOutward >= minSideMove &&
+        this.lastSwipeBilateral &&
         gapY < Math.max(0.32, avgScale * 2.3)
       ) {
-        this.armed = false;
-        this.cooldownUntilMs = nowMs + 650;
-        this.smoothProgress = 1;
-        return { armed: false, progress: 1, triggered: true };
+        return this.fire(nowMs);
       }
 
       return { armed: true, progress: this.smoothProgress, triggered: false };
@@ -347,6 +438,13 @@ export class DualHandPartingTracker {
     this.lastSeenTwoHandsMs = 0;
     this.cooldownUntilMs = 0;
     this.smoothProgress = 0;
+    this.closeSinceMs = 0;
+    this.lastClose = null;
+    this.lastSwipeFrac = 0;
+    this.lastSwipeBilateral = false;
+    this.prevPalms = null;
+    this.prevPalmMs = 0;
+    this.palmSpeedEma = [0, 0];
   }
 }
 
@@ -391,6 +489,8 @@ export class GestureTemporalFilter {
           partingProgress: raw.partingProgress,
           partingTriggered: raw.partingTriggered,
           releasing: raw.releasing,
+          primaryIndex: raw.primaryIndex,
+          handSpeed: raw.handSpeed,
         };
       }
     }

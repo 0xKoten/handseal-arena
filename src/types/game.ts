@@ -173,6 +173,8 @@ export interface SpellProjectile {
   isCrit: boolean;
   fromBoss?: boolean;
   fromSlot?: number;
+  /** 首領閃避成功：投射物飛向原位落空 */
+  missed?: boolean;
   targetX?: number;
   targetY?: number;
   targetZ?: number;
@@ -200,6 +202,10 @@ export interface BattleSnapshot {
   bossStaggerSec: number;
   bossEnraged: boolean;
   bossIntroTriggerId: number;
+  /** 完美格擋後的「破綻」秒數：期間首領無法閃避 */
+  bossOpeningSec: number;
+  /** 本場首領成功閃避次數 */
+  bossDodges: number;
   hpScale: number;
   intent: BossIntent;
   playerHp: number;

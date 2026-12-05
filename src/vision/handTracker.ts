@@ -21,6 +21,37 @@ let landmarkerPromise: Promise<HandLandmarker> | null = null;
 const temporalFilter = new GestureTemporalFilter();
 const partingTracker = new DualHandPartingTracker();
 
+/** 手掌移動超過此速度（每秒手掌長）時不累積結印進度 —— 畫圈、揮手都不能結印 */
+export const SEAL_MOVE_LIMIT = 2.4;
+/** 同一手印要再結一次，必須先放開（該手印消失）至少這麼久 */
+const SAME_SEAL_RELEASE_MS = 220;
+
+interface PalmSample {
+  x: number;
+  y: number;
+  t: number;
+  speed: number;
+}
+let palmSamples: PalmSample[] = [];
+
+/** 每隻手掌心（landmark 9）的 EMA 平滑速度，以手掌長正規化，與鏡頭距離無關 */
+function updatePalmSpeeds(hands: LandmarkPoint[][], nowMs: number): number[] {
+  if (hands.length !== palmSamples.length) {
+    // 手的數量變了（索引可能錯位）：重新取樣，避免一幀的假速度
+    palmSamples = hands.map((h) => ({ x: h[9].x, y: h[9].y, t: nowMs, speed: 0 }));
+    return palmSamples.map(() => 0);
+  }
+  return hands.map((h, i) => {
+    const prev = palmSamples[i];
+    const scale = Math.max(0.04, Math.hypot(h[0].x - h[9].x, h[0].y - h[9].y));
+    const dtSec = Math.max(0.008, (nowMs - prev.t) / 1000);
+    const inst = dtSec > 0.25 ? 0 : Math.hypot(h[9].x - prev.x, h[9].y - prev.y) / scale / dtSec;
+    const speed = prev.speed * 0.6 + inst * 0.4;
+    palmSamples[i] = { x: h[9].x, y: h[9].y, t: nowMs, speed };
+    return speed;
+  });
+}
+
 export async function getHandLandmarker(): Promise<HandLandmarker> {
   if (landmarkerPromise) return landmarkerPromise;
 
@@ -58,6 +89,21 @@ export async function getHandLandmarker(): Promise<HandLandmarker> {
   return landmarkerPromise;
 }
 
+/** 辨識器壞掉（例如 GPU context 遺失、連續丟錯）時關閉舊實例，下次 getHandLandmarker() 會重建 */
+export function resetHandLandmarker() {
+  const prev = landmarkerPromise;
+  landmarkerPromise = null;
+  prev
+    ?.then((lm) => {
+      try {
+        lm.close();
+      } catch {
+        // already broken
+      }
+    })
+    .catch(() => undefined);
+}
+
 export interface SealStabilityState {
   candidate: SealId | null;
   candidateSinceMs: number;
@@ -65,11 +111,14 @@ export interface SealStabilityState {
   lastLockedSeal: SealId | null;
   lastLockedAtMs: number;
   releasedSinceLock: boolean;
+  /** 上一個鎖定的手印從何時開始「不在」；持續 SAME_SEAL_RELEASE_MS 才算真正放開 */
+  lockedAbsentSinceMs: number;
 }
 
 export function createStabilityState(): SealStabilityState {
   temporalFilter.reset();
   partingTracker.reset();
+  palmSamples = [];
   return {
     candidate: null,
     candidateSinceMs: 0,
@@ -77,6 +126,7 @@ export function createStabilityState(): SealStabilityState {
     lastLockedSeal: null,
     lastLockedAtMs: 0,
     releasedSinceLock: true,
+    lockedAbsentSinceMs: 0,
   };
 }
 
@@ -100,12 +150,25 @@ export function tickSealStability(
   nowMs: number,
   holdMs: number
 ): StabilityTickResult {
-  const seal =
+  const rawSeal =
     classification.releasing || classification.partingTriggered || classification.partingProgress > 0.28
       ? null
       : classification.seal;
+  const confident = Boolean(rawSeal) && classification.confidence >= 0.65;
+  const seal = confident ? rawSeal : null;
 
-  if (!seal || classification.confidence < 0.65) {
+  // 「放開」判定：上一個鎖定的手印必須持續消失 SAME_SEAL_RELEASE_MS 以上，
+  // 不再因為一兩幀的動態模糊就算放開（舊版畫圈時會因此一直重複結同一印）
+  if (state.lastLockedSeal && !state.releasedSinceLock) {
+    if (seal === state.lastLockedSeal) {
+      state.lockedAbsentSinceMs = 0;
+    } else {
+      if (state.lockedAbsentSinceMs === 0) state.lockedAbsentSinceMs = nowMs;
+      if (nowMs - state.lockedAbsentSinceMs >= SAME_SEAL_RELEASE_MS) state.releasedSinceLock = true;
+    }
+  }
+
+  if (!seal) {
     // Grace window: tolerate tiny <=95ms frame dropouts before clearing candidate
     if (state.candidate && nowMs - state.lastSeenCandidateMs < 95) {
       const held = state.lastSeenCandidateMs - state.candidateSinceMs;
@@ -113,7 +176,6 @@ export function tickSealStability(
     }
     state.candidate = null;
     state.candidateSinceMs = 0;
-    state.releasedSinceLock = true;
     return { lockedSeal: null, holdProgress: 0 };
   }
 
@@ -122,19 +184,22 @@ export function tickSealStability(
   if (seal !== state.candidate) {
     state.candidate = seal;
     state.candidateSinceMs = nowMs;
-    if (seal !== state.lastLockedSeal) {
-      state.releasedSinceLock = true;
-    }
     return { lockedSeal: null, holdProgress: 0 };
   }
 
-  const sameSealCooldown = !state.releasedSinceLock && seal === state.lastLockedSeal;
+  // 同一手印：一定要先放開才能再結（不再有「按住 620ms 自動連發」）
+  if (!state.releasedSinceLock && seal === state.lastLockedSeal) {
+    state.candidateSinceMs = nowMs;
+    return { lockedSeal: null, holdProgress: 0 };
+  }
+
+  // 手在移動（畫圈、揮手）：不累積進度，必須把手停穩
+  if (classification.handSpeed > SEAL_MOVE_LIMIT) {
+    state.candidateSinceMs = nowMs;
+    return { lockedSeal: null, holdProgress: 0 };
+  }
+
   const elapsedSinceLock = nowMs - state.lastLockedAtMs;
-
-  if (sameSealCooldown && elapsedSinceLock < 620) {
-    return { lockedSeal: null, holdProgress: 0 };
-  }
-
   const held = nowMs - state.candidateSinceMs;
   const progress = Math.min(1, held / Math.max(120, holdMs));
 
@@ -142,6 +207,7 @@ export function tickSealStability(
     state.lastLockedSeal = seal;
     state.lastLockedAtMs = nowMs;
     state.releasedSinceLock = false;
+    state.lockedAbsentSinceMs = 0;
     state.candidateSinceMs = nowMs;
     return { lockedSeal: seal, holdProgress: 1 };
   }
@@ -168,6 +234,8 @@ export function detectFrame(
   const worldLandmarks = paired.map((p) => p.world || p.img);
 
   const raw = classifyHandLandmarks(landmarks, worldLandmarks);
+  const speeds = updatePalmSpeeds(landmarks, nowMs);
+  raw.handSpeed = speeds[raw.primaryIndex] ?? 0;
   const parting = partingTracker.update(landmarks, nowMs);
   raw.partingArmed = parting.armed;
   raw.partingProgress = parting.progress;

@@ -1,48 +1,23 @@
 <!doctype html>
-<html lang="zh-Hant-TW" data-theme="light">
+<html lang="zh-Hant-TW" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#000000" />
     <title>HandSeal Arena · 結印法師</title>
-    <script>
-      (() => {
-        let pref = new URLSearchParams(location.search).get('theme');
-        if (!['light', 'dark', 'system'].includes(pref)) {
-          try {
-            pref = localStorage.getItem('handseal-theme');
-          } catch (e) {
-            pref = null;
-          }
-        }
-        const dark =
-          pref === 'dark' ||
-          (pref !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
-        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-      })();
-    </script>
-    <link rel="preload" href="./fonts/plex-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <!-- 俐方體11號 Cubic 11（SIL OFL 1.1，授權見 fonts/OFL-Cubic-11.txt）：12px 網格繁中點陣字 -->
+    <link rel="preload" href="./fonts/Cubic_11.woff2" as="font" type="font/woff2" crossorigin />
     <style>
       @font-face {
-        font-family: "IBM Plex Sans";
-        src: url(./fonts/plex-sans-latin.woff2) format("woff2");
-        font-weight: 100 700;
-        font-display: swap;
-        unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-      }
-      @font-face {
-        font-family: "IBM Plex Mono";
-        src: url(./fonts/plex-mono-latin-400.woff2) format("woff2");
+        font-family: "Cubic 11";
+        src: url(./fonts/Cubic_11.woff2) format("woff2");
         font-weight: 400;
-        font-display: swap;
-        unicode-range: U+0000-00FF, U+2000-206F, U+2212;
+        font-display: block;
       }
-      @font-face {
-        font-family: "IBM Plex Mono";
-        src: url(./fonts/plex-mono-latin-500.woff2) format("woff2");
-        font-weight: 500;
-        font-display: swap;
-        unicode-range: U+0000-00FF, U+2000-206F, U+2212;
+      html,
+      body {
+        background: #000;
       }
     </style>
   </head>

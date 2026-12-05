@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { BOSSES, SEALS } from '../data/grimoire';
 import type { BattleEngine } from '../engine/battleEngine';
 import {
@@ -17,6 +22,17 @@ import {
   type MageRig3D,
 } from '../three/models';
 import { buildCustomGlbBossRig, type CustomBossRig3D } from '../three/bossLoader';
+import { HeadspinAvatar, loadHeadspinTemplate, type AvatarMode } from '../three/headspinAvatar';
+import {
+  ELEMENT_HEX,
+  RetroShader,
+  VfxSystem,
+  createAmbientMotes,
+  createBeamMaterial,
+  createNeutralGlowTexture,
+  getPalette,
+  type VfxElement,
+} from '../three/vfx';
 import { spellSynth } from '../audio/spellSynth';
 import type { AimState, CameraMode, HandTelemetry, RoomPlayer, SealId } from '../types/game';
 
@@ -29,87 +45,140 @@ interface Arena3DProps {
   castProgressRef: MutableRefObject<number>;
   aimStateRef: MutableRefObject<AimState>;
   localPlayerColor: string;
-}
-
-interface Particle3D {
-  mesh: THREE.Mesh;
-  vel: THREE.Vector3;
-  age: number;
-  maxAge: number;
-}
-
-interface Shockwave3D {
-  mesh: THREE.Mesh;
-  age: number;
-  maxAge: number;
-  maxScale: number;
+  reduceMotion?: boolean;
+  /** 獲勝轉場：'closeup' 時首領跪地、鏡頭切特寫 */
+  cinematicShotRef?: MutableRefObject<'none' | 'closeup'>;
 }
 
 // Semicircle positions for up to 3 remote co-op teammates flanking the local player at (0, 0, 5.2)
+// 本機玩家站在左前方（畫面左下，不會被底部戰鬥框擋住）；隊友依序排在右前、左右兩翼
+const LOCAL_SPOT: [number, number] = [-4.2, 3.6];
 const TEAMMATE_SPOTS: Array<[number, number]> = [
-  [-3.85, 4.35],
-  [3.85, 4.35],
-  [-6.2, 2.2],
-  [6.2, 2.2],
+  [4.2, 3.6],
+  [-6.6, 1.4],
+  [6.6, 1.4],
+  [-7.6, -1.5],
 ];
 
-function createProjectileMesh(
-  element: SealId | 'arcane',
+/** 俐方體11號：12px 網格點陣字，用 12 / 24 / 36px 才會清楚 */
+const PIXEL_FONT = '"Cubic 11", "Microsoft JhengHei UI", monospace';
+
+/** 每個「遊戲像素」佔幾個 CSS 像素：約 270 行掃描線的復古解析度 */
+const pixelSizeFor = (cssHeight: number) => Math.max(2, Math.round(cssHeight / 270));
+
+interface ProjectileGeoCache {
+  sphere: THREE.SphereGeometry;
+  torus: THREE.TorusGeometry;
+  octa: THREE.OctahedronGeometry;
+  spikeRing: THREE.TorusGeometry;
+}
+
+interface ProjectileEntry {
+  group: THREE.Group;
+  element: VfxElement;
+  kind: string;
+  fromBoss: boolean;
+  fromSlot?: number;
+  isCrit: boolean;
+  powerScale: number;
+  parried: boolean;
+  /** 首領閃避：抵達時只冒小火花，不播命中特效 */
+  missed: boolean;
+  color: THREE.Color;
+  lastPos: THREE.Vector3;
+  dir: THREE.Vector3;
+  spinners: THREE.Object3D[];
+  materials: THREE.Material[];
+}
+
+/** 依元素打造的投射物：白熱核心 + 元素光暈 + 專屬造型（不再每顆掛 PointLight） */
+function createProjectileVisual(
+  element: VfxElement,
   colorHex: string,
   isUltimate: boolean,
   fromBoss: boolean,
-  glowTex: THREE.CanvasTexture
-): THREE.Group {
+  glowTex: THREE.Texture,
+  geos: ProjectileGeoCache
+): { group: THREE.Group; spinners: THREE.Object3D[]; materials: THREE.Material[] } {
   const g = new THREE.Group();
-  const col = new THREE.Color(colorHex);
+  const pal = getPalette(element);
+  const spinners: THREE.Object3D[] = [];
+  const materials: THREE.Material[] = [];
+  const r = isUltimate ? (fromBoss ? 0.46 : 0.5) : fromBoss ? 0.38 : 0.24;
+  const bossCol = new THREE.Color(colorHex);
 
-  if (element === 'thunder' && !fromBoss) {
-    const spear = new THREE.Mesh(
-      new THREE.ConeGeometry(0.18, 2.0, 20),
-      new THREE.MeshBasicMaterial({ color: 0xfff5c0 })
-    );
-    spear.rotation.x = -Math.PI / 2;
-    const halo = new THREE.Mesh(
-      new THREE.TorusGeometry(0.45, 0.045, 16, 40),
-      new THREE.MeshBasicMaterial({ color: col })
-    );
-    g.add(spear, halo);
-  } else {
-    const r = isUltimate ? 0.62 : fromBoss ? 0.5 : 0.34;
-    const core = new THREE.Mesh(
-      new THREE.SphereGeometry(r, 28, 22),
-      new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
-        emissive: col,
-        emissiveIntensity: 1.5,
-        roughness: 0.08,
-        clearcoat: 1.0,
-      })
-    );
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(r * 1.4, 0.032, 14, 48),
-      new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.78 })
-    );
-    g.add(core, ring);
-  }
+  const coreMat = new THREE.MeshBasicMaterial({
+    color: fromBoss ? bossCol.clone().lerp(new THREE.Color('#ffe2d0'), 0.35).multiplyScalar(1.6) : pal.core.clone().multiplyScalar(2.2),
+  });
+  materials.push(coreMat);
+  const core = new THREE.Mesh(geos.sphere, coreMat);
+  core.scale.setScalar(r);
+  if (element === 'thunder' && !fromBoss) core.scale.set(r * 0.5, r * 0.5, r * 3.2);
+  g.add(core);
 
-  const glow = new THREE.Sprite(
-    new THREE.SpriteMaterial({
-      map: glowTex,
-      color: col,
+  const haloMat = new THREE.SpriteMaterial({
+    map: glowTex,
+    color: (fromBoss ? bossCol.clone() : pal.glow.clone()).multiplyScalar(fromBoss ? 1.2 : 1.3),
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  materials.push(haloMat);
+  const halo = new THREE.Sprite(haloMat);
+  halo.scale.setScalar(r * (isUltimate ? 5.5 : 5));
+  g.add(halo);
+
+  const addRing = (color: THREE.Color, scale: number, tilt: number, geo: THREE.TorusGeometry = geos.torus) => {
+    const m = new THREE.MeshBasicMaterial({
+      color,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.9,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
-    })
-  );
-  const gScale = isUltimate ? 3.2 : 2.1;
-  glow.scale.set(gScale, gScale, 1);
-  g.add(glow);
+    });
+    materials.push(m);
+    const ring = new THREE.Mesh(geo, m);
+    ring.scale.setScalar(scale);
+    ring.rotation.x = tilt;
+    g.add(ring);
+    spinners.push(ring);
+    return ring;
+  };
 
-  const light = new THREE.PointLight(col, isUltimate ? 6 : 3.5, 9);
-  g.add(light);
-  return g;
+  if (fromBoss) {
+    addRing(bossCol.clone().multiplyScalar(2.4), r * 1.7, Math.PI / 2, geos.spikeRing);
+    addRing(new THREE.Color('#ffd27a').multiplyScalar(1.6), r * 2.2, 0.3);
+  } else if (element === 'earth') {
+    const crystalMat = new THREE.MeshBasicMaterial({ color: pal.glow.clone().multiplyScalar(1.7) });
+    materials.push(crystalMat);
+    const crystal = new THREE.Mesh(geos.octa, crystalMat);
+    crystal.scale.set(r * 1.2, r * 1.7, r * 1.2);
+    g.add(crystal);
+    spinners.push(crystal);
+    addRing(pal.deep.clone().multiplyScalar(2.2), r * 2.1, Math.PI / 2);
+  } else if (element === 'water') {
+    addRing(pal.glow.clone().multiplyScalar(2.4), r * 1.8, 0);
+  } else if (element === 'fire') {
+    const flameMat = new THREE.SpriteMaterial({
+      map: glowTex,
+      color: pal.deep.clone().multiplyScalar(2.0),
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    materials.push(flameMat);
+    const flame = new THREE.Sprite(flameMat);
+    flame.scale.set(r * 5, r * 9, 1);
+    flame.position.y = r * 0.8;
+    g.add(flame);
+  }
+
+  if (element === 'arcane' || isUltimate) {
+    addRing(pal.core.clone().multiplyScalar(2.6), r * 2.0, Math.PI / 2);
+    addRing(pal.deep.clone().multiplyScalar(2.4), r * 2.6, 0.4);
+  }
+
+  return { group: g, spinners, materials };
 }
 
 export function Arena3D({
@@ -121,6 +190,8 @@ export function Arena3D({
   castProgressRef,
   aimStateRef,
   localPlayerColor,
+  reduceMotion = false,
+  cinematicShotRef,
 }: Arena3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hudCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -128,6 +199,10 @@ export function Arena3D({
   const mouseRef = useRef({ x: 0, y: 0, screenX: 0.5, screenY: 0.44, lastMoveAt: 0 });
   const cameraModeRef = useRef<CameraMode>(cameraMode);
   cameraModeRef.current = cameraMode;
+  const reduceMotionRef = useRef(reduceMotion);
+  reduceMotionRef.current = reduceMotion;
+  const cineShotHolder = useRef(cinematicShotRef);
+  cineShotHolder.current = cinematicShotRef;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -137,7 +212,7 @@ export function Arena3D({
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: true,
+        antialias: false,
         alpha: false,
         powerPreference: 'high-performance',
       });
@@ -149,7 +224,7 @@ export function Arena3D({
     renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
+    renderer.toneMappingExposure = 0.92;
     renderer.domElement.className = 'arena-webgl-canvas';
     container.insertBefore(renderer.domElement, hudCanvas);
 
@@ -162,15 +237,36 @@ export function Arena3D({
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
     scene.environment = envRT.texture;
-    scene.environmentIntensity = 0.72;
+    scene.environmentIntensity = 0.42;
 
     const glowTex = createSoftGlowTexture();
+    const neutralGlowTex = createNeutralGlowTexture();
     const skyDome = createSkyDome();
     scene.add(skyDome);
 
     const camera = new THREE.PerspectiveCamera(54, 16 / 9, 0.1, 120);
     camera.position.set(0, 4.2, 11.2);
     const camLookTarget = new THREE.Vector3(0, 2.3, -4.5);
+
+    // ---- Post-processing: HDR 渲染 → Bloom 輝光 → ACES 色調映射輸出 ----
+    // 8-bit 像素化：整個場景以低解析度渲染，再由 CSS image-rendering: pixelated 放大
+    const composer = new EffectComposer(
+      renderer,
+      new THREE.WebGLRenderTarget(1, 1, {
+        type: THREE.HalfFloatType,
+        minFilter: THREE.NearestFilter,
+        magFilter: THREE.NearestFilter,
+      })
+    );
+    composer.addPass(new RenderPass(scene, camera));
+    const bloomPass = new UnrealBloomPass(new THREE.Vector2(320, 180), 0.3, 0.2, 0.95);
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+    const retroPass = new ShaderPass(RetroShader);
+    composer.addPass(retroPass);
+
+    // ---- GPU 粒子特效系統 ----
+    const vfx = new VfxSystem(scene);
 
     // ---- Warm-vs-Cool Cinema Lighting (Gold Key + Cool Moonlight Rim + Crimson Horizon) ----
     const hemi = new THREE.HemisphereLight(0xffd7a8, 0x1d1126, 1.05);
@@ -198,11 +294,12 @@ export function Arena3D({
 
     // ---- Grand Obsidian-Lacquer & Brushed-Gold Tiered Sanctum Dais ----
     const platformMat = new THREE.MeshPhysicalMaterial({
-      color: 0x130e1c,
-      roughness: 0.28,
-      metalness: 0.65,
-      clearcoat: 0.65,
-      clearcoatRoughness: 0.22,
+      color: 0x0a0810,
+      roughness: 0.55,
+      metalness: 0.4,
+      clearcoat: 0.25,
+      clearcoatRoughness: 0.5,
+      envMapIntensity: 0.18,
     });
     const goldMat = new THREE.MeshPhysicalMaterial({
       color: 0xe6b862,
@@ -241,8 +338,9 @@ export function Arena3D({
       new THREE.PlaneGeometry(18.2, 18.2),
       new THREE.MeshBasicMaterial({
         map: runeTex,
+        color: new THREE.Color(1.25, 1.05, 0.82),
         transparent: true,
-        opacity: 0.48,
+        opacity: 0.55,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       })
@@ -366,35 +464,60 @@ export function Arena3D({
       pillars.push(pg);
     }
 
-    // Warm golden ember & twilight blossom-spark motes drifting upward
-    const dustCount = 170;
-    const dustPos = new Float32Array(dustCount * 3);
-    for (let i = 0; i < dustCount; i++) {
-      dustPos[i * 3] = (Math.random() - 0.5) * 34;
-      dustPos[i * 3 + 1] = Math.random() * 13;
-      dustPos[i * 3 + 2] = (Math.random() - 0.5) * 30 - 3;
-    }
-    const dustGeo = new THREE.BufferGeometry();
-    dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
-    const dustPoints = new THREE.Points(
-      dustGeo,
-      new THREE.PointsMaterial({
-        map: glowTex,
-        color: 0xffd27d,
-        size: 0.19,
-        alphaTest: 0.01,
-        transparent: true,
-        opacity: 0.52,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    scene.add(dustPoints);
+    // 環境飄浮光點：GPU 動畫的金色餘燼與冷色螢光
+    const motes = createAmbientMotes(280, 14);
+    scene.add(motes);
 
     // ---- Local Player 3D Mage Character (visible in 3rd-Person POV!) ----
-    const localMagePos = new THREE.Vector3(0, 0, 5.4);
+    const localMagePos = new THREE.Vector3(LOCAL_SPOT[0], 0, LOCAL_SPOT[1]);
     const localMage: MageRig3D = buildMageRig(localPlayerColor || '#5b9bff');
     localMage.root.position.copy(localMagePos);
+
+    // ---- 法師站位：依底部戰鬥框的實際位置，反推到 3D 地面上的空位，永遠不被 HUD 擋住 ----
+    const localMageTarget = localMagePos.clone();
+    const avatarCam = new THREE.PerspectiveCamera(52, 16 / 9, 0.1, 120);
+    avatarCam.position.set(0, 4.35, 11.4); // 第三人稱基準鏡位（不含滑鼠視差與震動）
+    avatarCam.lookAt(0, 2.35, -4.5);
+    const avatarRay = new THREE.Raycaster();
+    const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    const avatarHit = new THREE.Vector3();
+    const avatarNdc = new THREE.Vector2();
+    let nextAvatarSpotAt = 0;
+    const computeAvatarSpot = () => {
+      const host = container.getBoundingClientRect();
+      const w = host.width;
+      const h = host.height;
+      if (w < 10 || h < 10) return;
+      const dock = document.querySelector('.hud-bottom-center')?.getBoundingClientRect();
+      // 目標：法師「腳底」在畫面上的位置（相對於 3D 容器的 CSS 像素）
+      let footX = w * 0.14;
+      let footY = h - 18;
+      if (dock && dock.width > 0) {
+        const leftFree = dock.left - host.left - 16;
+        if (leftFree >= 170) {
+          // 左側空間夠：站在戰鬥框左邊空位的正中間（腳底留邊距，頭轉時腿也不出框）
+          footX = Math.max(70, leftFree * 0.5);
+          footY = h - 40;
+        } else {
+          // 窄螢幕：站在戰鬥框正上方偏左，腳踩框的上緣
+          footX = Math.max(70, dock.left - host.left + dock.width * 0.16);
+          footY = dock.top - host.top - 14;
+        }
+      }
+      avatarCam.aspect = w / h;
+      avatarCam.updateProjectionMatrix();
+      // 首領飛高時實際鏡頭會往上仰（lookAt y 隨首領高度上移），一併算進來
+      avatarCam.lookAt(0, 2.35 + bossPos.y * 0.42, -4.5);
+      avatarCam.updateMatrixWorld();
+      avatarNdc.set((footX / w) * 2 - 1, -(footY / h) * 2 + 1);
+      avatarRay.setFromCamera(avatarNdc, avatarCam);
+      if (!avatarRay.ray.intersectPlane(groundPlane, avatarHit)) return;
+      // 限制在聖殿平台上，也不要擠到首領旁邊
+      const r = Math.hypot(avatarHit.x, avatarHit.z);
+      if (r > 9.4) avatarHit.multiplyScalar(9.4 / r);
+      avatarHit.z = Math.max(-0.5, avatarHit.z);
+      localMageTarget.set(avatarHit.x, 0, avatarHit.z);
+    };
     scene.add(localMage.root);
 
     // ---- Local Player Live 3D Articulated Spirit Hands (Visible in BOTH 1st & 3rd Person!) ----
@@ -460,35 +583,19 @@ export function Arena3D({
     // ---- Multiplayer Teammate 3D Mage Pool (up to 3 co-op allies!) ----
     const teammateRigs = new Map<string, { rig: MageRig3D; spotIdx: number; worldPos: THREE.Vector3 }>();
 
-    // ---- Ultimate Arcane Convergence 3D Beam ----
+    // ---- 奧義光束：流動能量 shader，每幀對準首領核心 ----
     const ultBeamGroup = new THREE.Group();
-    const beamLen = 11.4;
-    const beamCore = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.32, 0.58, beamLen, 16, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0xffffff,
-        transparent: true,
-        opacity: 0.92,
-        blending: THREE.AdditiveBlending,
-        side: THREE.DoubleSide,
-      })
-    );
-    beamCore.rotation.x = Math.PI / 2;
-    const beamOuter = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.78, 1.22, beamLen, 16, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0x5b9bff,
-        transparent: true,
-        opacity: 0.55,
-        blending: THREE.AdditiveBlending,
-        side: THREE.DoubleSide,
-      })
-    );
-    beamOuter.rotation.x = Math.PI / 2;
+    const beamCoreMat = createBeamMaterial('#ffffff', '#9cc4ff', false);
+    const beamOuterMat = createBeamMaterial('#b8d4ff', '#9a5cff', true);
+    const beamCore = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 1, 24, 1, true), beamCoreMat);
+    const beamOuter = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.6, 1, 32, 1, true), beamOuterMat);
+    beamCore.position.y = 0.5;
+    beamOuter.position.y = 0.5;
     ultBeamGroup.add(beamCore, beamOuter);
-    ultBeamGroup.position.set(0, 2.35, -0.3);
     ultBeamGroup.visible = false;
     scene.add(ultBeamGroup);
+    const beamUp = new THREE.Vector3(0, 1, 0);
+    const beamDir = new THREE.Vector3();
 
     // ---- Unified Real-Photo 26-Joint Boss Rig (王育文 — 再拔一獎 v2 ./models/boss.glb) ----
     let currentBossStage = -1;
@@ -497,6 +604,31 @@ export function Arena3D({
     let customBossLoading = false;
     let customBossFailed = false;
     let disposed = false;
+    // 獲勝轉場：首領單膝跪地、右手按胸口（全黑那一刻切換，避免看到瞬移）
+    let bossKneeling = false;
+    let snapCineCamera = false;
+    let cineSince = 0;
+
+    // ---- 玩家角色：headspin.glb（載入失敗時保留原本的法師） ----
+    let avatarTemplate: Awaited<ReturnType<typeof loadHeadspinTemplate>> | null = null;
+    let localAvatar: HeadspinAvatar | null = null;
+    let prevAvatarCastAt = engine.getVisualState().lastCastAt;
+    const teammateAvatars = new Map<string, HeadspinAvatar>();
+    const attachAvatar = (rig: MageRig3D): HeadspinAvatar | null => {
+      if (!avatarTemplate) return null;
+      const av = new HeadspinAvatar(avatarTemplate);
+      if (!av.loaded) return null;
+      rig.body.visible = false; // 保留 root 上的護盾罩、法印珠、腳下色環
+      rig.root.add(av.object);
+      return av;
+    };
+    loadHeadspinTemplate()
+      .then((gltf) => {
+        if (disposed) return;
+        avatarTemplate = gltf;
+        localAvatar = attachAvatar(localMage);
+      })
+      .catch((err) => console.warn('[Arena3D] headspin.glb 載入失敗，保留法師模型：', err));
     const bossPos = new THREE.Vector3(0, 0, -5.0);
     const bossVel = new THREE.Vector3(0, 0, 0);
     const bossTarget = new THREE.Vector3(0, 0, -5.0);
@@ -514,6 +646,13 @@ export function Arena3D({
     let introTearVfxFired = false;
     let introCheerVfxFired = false;
     let prevAttackTriggerId = -1;
+    // ---- 首領閃避：0.26 秒側閃 + 傾身 + 像素殘影 ----
+    const BOSS_DODGE_DUR = 0.26;
+    let prevDodgeTriggerId = engine.getVisualState().bossDodgeTriggerId;
+    let bossDodgeT = 0;
+    let bossDodgeLean = 0;
+    const bossDodgeFrom = new THREE.Vector3();
+    const bossDodgeTo = new THREE.Vector3();
     let prevAwardVisible = false;
 
     const mountCustomBoss = (stageIdx: number) => {
@@ -588,61 +727,72 @@ export function Arena3D({
       orbMats.push(mat);
     }
 
-    // ---- Dynamic 3D Projectiles, Smooth Glowing Particles & Shockwaves ----
-    const activeProjectiles = new Map<number, THREE.Group>();
-    const particles3D: Particle3D[] = [];
-    const shockwaves3D: Shockwave3D[] = [];
-    const sparkGeo = new THREE.SphereGeometry(0.095, 12, 10);
+    // ---- 投射物 + 特效包裝（舊呼叫點沿用，實作改走 GPU 粒子系統） ----
+    const activeProjectiles = new Map<number, ProjectileEntry>();
+    const projGeos: ProjectileGeoCache = {
+      sphere: new THREE.SphereGeometry(1, 24, 18),
+      torus: new THREE.TorusGeometry(1, 0.05, 10, 56),
+      octa: new THREE.OctahedronGeometry(1, 0),
+      spikeRing: new THREE.TorusGeometry(1, 0.11, 4, 9),
+    };
+    const projLights = [new THREE.PointLight(0xffffff, 0, 9, 1.6), new THREE.PointLight(0xffffff, 0, 9, 1.6)];
+    projLights.forEach((l) => scene.add(l));
+    const tmpColor = new THREE.Color();
+    const tmpVec = new THREE.Vector3();
+    const tmpVec2 = new THREE.Vector3();
 
     const spawnBurst3D = (origin: THREE.Vector3, colorHex: string, count = 24, speed = 5.8) => {
-      const col = new THREE.Color(colorHex);
-      for (let i = 0; i < count; i++) {
-        const m = new THREE.Mesh(
-          sparkGeo,
-          new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 1 })
-        );
-        m.position.copy(origin);
-        const dir = new THREE.Vector3(
-          Math.random() - 0.5,
-          Math.random() - 0.3,
-          Math.random() - 0.5
-        ).normalize();
-        const vel = dir.multiplyScalar(speed * (0.4 + Math.random() * 0.9));
-        scene.add(m);
-        particles3D.push({ mesh: m, vel, age: 0, maxAge: 0.45 + Math.random() * 0.35 });
-      }
+      tmpColor.set(colorHex);
+      vfx.burst(origin, tmpColor.clone(), {
+        count,
+        speed: [speed * 0.45, speed * 1.25],
+        life: [0.35, 0.75],
+        size: [0.04, 0.08],
+        drag: 2.6,
+        gravity: 2.5,
+        stretch: 0.045,
+        colorEnd: new THREE.Color(colorHex).multiplyScalar(0.4),
+        intensity: 2.4,
+      });
     };
 
     const spawnShockwave3D = (origin: THREE.Vector3, colorHex: string, maxScale = 4.6) => {
-      const m = new THREE.Mesh(
-        new THREE.TorusGeometry(0.85, 0.06, 8, 32),
-        new THREE.MeshBasicMaterial({
-          color: new THREE.Color(colorHex),
-          transparent: true,
-          opacity: 0.9,
-          blending: THREE.AdditiveBlending,
-        })
-      );
-      m.position.copy(origin);
-      m.lookAt(camera.position);
-      scene.add(m);
-      shockwaves3D.push({ mesh: m, age: 0, maxAge: 0.52, maxScale });
+      vfx.ring(origin.x, origin.y, origin.z, {
+        mode: 'billboard',
+        color: new THREE.Color(colorHex),
+        r0: 0.3,
+        r1: maxScale * 0.75,
+        life: 0.52,
+        thickness: 0.14,
+        intensity: 2,
+      });
     };
 
+    let prevQueueLen = 0;
+    let prevPhase = engine.getSnapshot().phase;
+    let prevUltBeamActive = false;
+
     let prevBossFlash = 0;
-    let prevParryFlash = 0;
-    let prevPlayerFlash = 0;
 
     // ---- Resize Observer ----
     const resize = () => {
       const rect = container.getBoundingClientRect();
       const w = Math.max(320, Math.floor(rect.width));
       const h = Math.max(240, Math.floor(rect.height));
+      const ps = pixelSizeFor(h);
+      renderer.setPixelRatio(1 / ps);
       renderer.setSize(w, h, false);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
 
       const dpr = Math.min(2, window.devicePixelRatio || 1);
+      composer.setPixelRatio(1 / ps);
+      composer.setSize(w, h);
+      const bufW = Math.floor(w / ps);
+      const bufH = Math.floor(h / ps);
+      retroPass.uniforms.uResolution.value.set(bufW, bufH);
+      vfx.setPixelHeight(bufH);
+      motes.material.uniforms.uPixelRatio.value = 1 / ps;
       hudCanvas.width = Math.floor(w * dpr);
       hudCanvas.height = Math.floor(h * dpr);
     };
@@ -693,6 +843,9 @@ export function Arena3D({
       const mates = teammatesRef.current;
       const cp = Math.max(0, Math.min(1, castProgressRef.current));
       const isThird = cameraModeRef.current === 'third';
+      const calm = reduceMotionRef.current;
+      vfx.quality = calm ? 0.45 : 1;
+      bloomPass.strength = calm ? 0.2 : 0.3;
 
       ensureBossRig(snap.bossIndex);
 
@@ -703,25 +856,68 @@ export function Arena3D({
         : 0;
 
       // 1. Smooth 1st-Person <-> 3rd-Person Camera Interpolation + Shake + Charge Focus + Boss Intro Zoom
-      const targetFov = vis.ultBeam > 0.05 ? 66 : (isThird ? 52 : 58) - cp * 4.5 - introCamZoom * 2.2;
-      camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 7);
-      camera.updateProjectionMatrix();
+      // 獲勝轉場：全黑時把首領移到中央擺跪姿，鏡頭直接切特寫
+      const postWin = snap.phase === 'stage_clear' || snap.phase === 'victory';
+      const wantCloseup = cineShotHolder.current?.current === 'closeup';
+      if (!postWin) bossKneeling = false;
+      if (postWin && wantCloseup && !bossKneeling) {
+        bossKneeling = true;
+        snapCineCamera = true;
+        cineSince = vis.time;
+        bossPos.set(0, 0, -5);
+        bossVel.set(0, 0, 0);
+        bossTarget.set(0, 0, -5);
+        bossBlinkPhase = 0;
+        bossDodgeT = 0;
+      }
+      const cineActive = bossKneeling && wantCloseup;
+      const cineHeadY = customBossRig ? customBossRig.headY : bossRig ? bossRig.headLocalY : 4.75;
+
+      // 1. Smooth 1st-Person <-> 3rd-Person Camera Interpolation + Shake + Charge Focus + Boss Intro Zoom
+      const targetFov = cineActive
+        ? 36
+        : vis.ultBeam > 0.05
+          ? 66
+          : (isThird ? 52 : 58) - cp * 4.5 - introCamZoom * 2.2;
+      camera.fov += (targetFov - camera.fov) * Math.min(1, dt * (cineActive ? 3 : 7));
 
       const idleOrbit = snap.phase === 'ready' || snap.phase === 'victory' ? Math.sin(vis.time * 0.45) * 1.45 : 0;
-      const shakeMag = vis.shake * 0.36;
+      const shakeMag = vis.shake * (calm ? 0.08 : 0.36);
       const sx = shakeMag > 0.005 ? (Math.random() - 0.5) * shakeMag : 0;
       const sy = shakeMag > 0.005 ? (Math.random() - 0.5) * shakeMag : 0;
 
-      const desiredCamX = (isThird ? 0 : 0) + mouseRef.current.x * (isThird ? 1.1 : 0.45) + idleOrbit + sx;
-      const desiredCamY = (isThird ? 4.35 : 2.38) - mouseRef.current.y * 0.35 + Math.sin(vis.time * 1.2) * 0.06 - introCamZoom * 0.25 + sy;
-      const desiredCamZ = (isThird ? 11.4 : 6.75) + (vis.ultBeam > 0.05 ? 0.55 * vis.ultBeam : 0) - introCamZoom;
+      let desiredCamX = (isThird ? 0 : 0) + mouseRef.current.x * (isThird ? 1.1 : 0.45) + idleOrbit + sx;
+      let desiredCamY = (isThird ? 4.35 : 2.38) - mouseRef.current.y * 0.35 + Math.sin(vis.time * 1.2) * 0.06 - introCamZoom * 0.25 + sy;
+      let desiredCamZ = (isThird ? 11.4 : 6.75) + (vis.ultBeam > 0.05 ? 0.55 * vis.ultBeam : 0) - introCamZoom;
+      let lookX = 0;
+      let lookY = (isThird ? 2.35 : 2.45) + bossPos.y * 0.42;
+      let lookZ = -4.5;
+      if (cineActive) {
+        // 稍微從左前方、略高的角度拍跪著的首領，緩慢推近
+        const push = Math.min(1.4, (vis.time - cineSince) * 0.1);
+        desiredCamX = bossPos.x - 1.9 + Math.sin(vis.time * 0.25) * 0.15;
+        desiredCamY = cineHeadY * 0.52;
+        desiredCamZ = bossPos.z + 6.4 - push;
+        lookX = bossPos.x;
+        lookY = cineHeadY * 0.4;
+        lookZ = bossPos.z;
+      }
 
-      camera.position.x += (desiredCamX - camera.position.x) * Math.min(1, dt * 7);
-      camera.position.y += (desiredCamY - camera.position.y) * Math.min(1, dt * 7);
-      camera.position.z += (desiredCamZ - camera.position.z) * Math.min(1, dt * 7);
-
-      const desiredLookY = (isThird ? 2.35 : 2.45) + bossPos.y * 0.42;
-      camLookTarget.y += (desiredLookY - camLookTarget.y) * Math.min(1, dt * 7);
+      const camLerp = Math.min(1, dt * (cineActive ? 2.2 : 7));
+      if (snapCineCamera) {
+        snapCineCamera = false;
+        camera.position.set(desiredCamX, desiredCamY, desiredCamZ);
+        camLookTarget.set(lookX, lookY, lookZ);
+        camera.fov = targetFov;
+      } else {
+        camera.position.x += (desiredCamX - camera.position.x) * camLerp;
+        camera.position.y += (desiredCamY - camera.position.y) * camLerp;
+        camera.position.z += (desiredCamZ - camera.position.z) * camLerp;
+        camLookTarget.x += (lookX - camLookTarget.x) * camLerp;
+        camLookTarget.y += (lookY - camLookTarget.y) * camLerp;
+        camLookTarget.z += (lookZ - camLookTarget.z) * camLerp;
+      }
+      camera.updateProjectionMatrix();
       camera.lookAt(camLookTarget);
 
       // 2. Environment Animation
@@ -734,12 +930,15 @@ export function Arena3D({
         p.position.y = p.userData.baseY + Math.sin(vis.time * 0.8 + p.userData.phase) * 0.28;
         if (p.userData.tip) p.userData.tip.rotation.y = vis.time * 1.5;
       }
-      const posArr = dustGeo.attributes.position.array as Float32Array;
-      for (let i = 0; i < dustCount; i++) {
-        posArr[i * 3 + 1] += dt * 0.42;
-        if (posArr[i * 3 + 1] > 12) posArr[i * 3 + 1] = 0.2;
+      motes.material.uniforms.uTime.value = vis.time;
+
+      // 法師站位：每 0.5 秒依 HUD 版面重算一次，平滑移動過去
+      if (now >= nextAvatarSpotAt) {
+        nextAvatarSpotAt = now + 500;
+        computeAvatarSpot();
       }
-      dustGeo.attributes.position.needsUpdate = true;
+      localMagePos.lerp(localMageTarget, Math.min(1, dt * 5));
+      localMage.root.position.copy(localMagePos);
 
       // 3. Local Player 4-Limbed Humanoid 3D Mage (3rd-Person) — clean unobstructed silhouette
       const castKick = Math.max(cp * 0.75, Math.max(0, 1 - (vis.time - vis.lastCastAt) * 3.5));
@@ -766,6 +965,31 @@ export function Arena3D({
         }
       }
 
+      // 玩家角色：施法時頭轉、奧義完整頭轉、非戰鬥時循環頭轉
+      const avatarMode: AvatarMode = snap.phase === 'fighting' ? 'battle' : snap.phase === 'defeat' ? 'defeat' : 'showcase';
+      if (vis.lastCastAt !== prevAvatarCastAt) {
+        prevAvatarCastAt = vis.lastCastAt;
+        if (snap.phase === 'fighting') localAvatar?.burstSpin(vis.ultBeam > 0.5 ? 'ult' : 'cast');
+      }
+      // 半側身：一半面向首領、一半朝向鏡頭，看得到照片側臉（root 正面是 -Z）
+      tmpVec.set(bossPos.x - localMagePos.x, 0, bossPos.z - localMagePos.z).normalize().multiplyScalar(0.55);
+      tmpVec2.set(camera.position.x - localMagePos.x, 0, camera.position.z - localMagePos.z).normalize().multiplyScalar(0.45);
+      tmpVec.add(tmpVec2);
+      const faceYaw = Math.atan2(-tmpVec.x, -tmpVec.z);
+      let faceDiff = faceYaw - localMage.root.rotation.y;
+      while (faceDiff > Math.PI) faceDiff -= Math.PI * 2;
+      while (faceDiff < -Math.PI) faceDiff += Math.PI * 2;
+      localMage.root.rotation.y += faceDiff * Math.min(1, dt * 6);
+      if (localAvatar && isThird) {
+        localAvatar.update(dt, {
+          time: vis.time,
+          mode: avatarMode,
+          castKick: cp,
+          guarding: snap.guarding || snap.playerReflect || vis.parryFlash > 0.05,
+          hit: vis.playerFlash,
+        });
+      }
+
       // Position live 3D Hands cleanly for both 1st and 3rd person!
       const targetHandY = isThird ? 1.85 : 1.72;
       const targetHandZ = isThird ? 3.85 : 4.55;
@@ -790,7 +1014,7 @@ export function Arena3D({
       // Casting Ring & Orbiting Seal Crystals (accelerate & converge during 1s Release Charge!)
       castRingOuter.rotation.z += dt * (snap.sealQueue.length > 0 ? 1.8 + cp * 8.5 : 0.55);
       castRingInner.rotation.z -= dt * (1.2 + cp * 6.5);
-      const ringColor = snap.ultGauge >= 100 && cp > 0.05 && snap.sealQueue.length === 0 ? '#5b9bff' : activeHandSeal ? SEALS[activeHandSeal].color : '#5b9bff';
+      const ringColor = snap.ultGauge >= 100 && cp > 0.05 && snap.sealQueue.length === 0 ? ELEMENT_HEX.arcane : activeHandSeal ? ELEMENT_HEX[activeHandSeal] : ELEMENT_HEX.arcane;
       castRingMat.color.set(ringColor);
       castLight.color.set(ringColor);
       castLight.intensity = 2.2 + snap.sealQueue.length * 1.6 + cp * 7.5 + vis.ultBeam * 8;
@@ -812,10 +1036,30 @@ export function Arena3D({
           mesh.rotation.x = vis.time * (2.4 + cp * 5);
           mesh.rotation.y = vis.time * (1.9 + cp * 5);
           sealSlotMats[i].color.set(def.color);
-          sealSlotMats[i].emissive.set(def.color);
+          sealSlotMats[i].emissive.set(ELEMENT_HEX[sId]);
+          sealSlotMats[i].emissiveIntensity = 2.2 + cp * 2;
         } else {
           mesh.visible = false;
         }
+      }
+
+      // 結印寫入瞬間：在新法印珠位置爆出元素火花
+      if (snap.sealQueue.length > prevQueueLen && snap.phase === 'fighting') {
+        const newIdx = snap.sealQueue.length - 1;
+        const sId = snap.sealQueue[newIdx];
+        const orb = sealSlotMeshes[newIdx];
+        if (sId && orb) {
+          tmpVec.copy(handsAnchor.position).add(orb.position);
+          vfx.sealLock(tmpVec, sId);
+        }
+      }
+      prevQueueLen = snap.sealQueue.length;
+
+      // 雙手划開蓄力：粒子螺旋匯聚到雙手中心
+      if (cp > 0.03 && snap.phase === 'fighting') {
+        const chargeEl: VfxElement =
+          snap.ultGauge >= 100 ? 'arcane' : ((snap.sealQueue[snap.sealQueue.length - 1] as SealId | undefined) ?? 'arcane');
+        vfx.chargeSwirl(handsAnchor.position, chargeEl, cp, dt, isThird ? 1.5 : 1.05);
       }
 
       // 1st-Person Guard Ring (ONLY while actively guarding or parrying!)
@@ -851,6 +1095,21 @@ export function Arena3D({
         }
 
         const r = entry.rig;
+        let mateAvatar = teammateAvatars.get(mate.id);
+        if (!mateAvatar && avatarTemplate) {
+          const av = attachAvatar(r);
+          if (av) {
+            teammateAvatars.set(mate.id, av);
+            mateAvatar = av;
+          }
+        }
+        mateAvatar?.update(dt, {
+          time: vis.time + idx * 0.7,
+          mode: avatarMode,
+          castKick: 0,
+          guarding: mate.guarding,
+          hit: 0,
+        });
         r.body.position.y = Math.sin(vis.time * 2.2 + idx * 1.3) * 0.06;
         r.halo.rotation.z = vis.time * 0.9;
         r.shieldDome.visible = mate.guarding;
@@ -886,6 +1145,8 @@ export function Arena3D({
       for (const [id, entry] of teammateRigs.entries()) {
         if (!presentIds.has(id)) {
           scene.remove(entry.rig.root);
+          teammateAvatars.get(id)?.dispose();
+          teammateAvatars.delete(id);
           teammateRigs.delete(id);
         }
       }
@@ -924,8 +1185,9 @@ export function Arena3D({
           bossBlinkBannerSec = 0;
           bossNextBlinkAt = vis.time + 5.6;
           activeBossRoot.scale.set(1, 1, 1);
-          spawnShockwave3D(new THREE.Vector3(0, 0.25, -4.6), '#ffd166', 5.2);
-          spawnBurst3D(new THREE.Vector3(0, bossCoreY, -4.6), boss.color, 20, 5.0);
+          vfx.ring(0, 0.07, -4.6, { mode: 'ground', color: new THREE.Color('#ffd27a'), r0: 0.5, r1: 6.2, life: 1.0, thickness: 0.1, intensity: 2.2 });
+          vfx.ring(0, 0.07, -4.6, { mode: 'ground', color: new THREE.Color(boss.accent), r0: 0.3, r1: 4.2, life: 0.9, thickness: 0.16, delay: 0.12, intensity: 2 });
+          spawnBurst3D(new THREE.Vector3(0, bossCoreY, -4.6), boss.accent, 24, 5.0);
         }
 
         bossBlinkBannerSec = Math.max(0, bossBlinkBannerSec - dt);
@@ -942,6 +1204,7 @@ export function Arena3D({
           !isStaggered &&
           !isAwardMotion &&
           bossBlinkPhase <= 0 &&
+          bossDodgeT <= 0 &&
           vis.time >= bossNextBlinkAt
         ) {
           bossNextBlinkAt = vis.time + (snap.bossEnraged ? 2.8 + Math.random() * 1.7 : 4.4 + Math.random() * 2.5);
@@ -953,8 +1216,7 @@ export function Arena3D({
           const destY = Math.random() < 0.62 ? 1.7 + Math.random() * 1.55 : 0;
           bossBlinkDest.set(destX, destY, destZ);
           const departPt = new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY, bossPos.z);
-          spawnShockwave3D(departPt, '#7ec8ff', 4.4);
-          spawnBurst3D(departPt, '#a855f7', 22, 6.4);
+          vfx.blinkOut(departPt, bossHeadY);
           spellSynth.playBossBlink();
         }
 
@@ -977,8 +1239,7 @@ export function Arena3D({
               const arriveYaw = Math.atan2(0 - bossPos.x, 5.4 - bossPos.z) + (customBossRig ? customBossRig.facingOffsetY : 0);
               activeBossRoot.rotation.y = arriveYaw;
               const arrivePt = new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY, bossPos.z);
-              spawnShockwave3D(arrivePt, '#ffd166', 5.0);
-              spawnBurst3D(arrivePt, '#7ec8ff', 28, 7.2);
+              vfx.blinkIn(arrivePt, bossPos.y);
             }
             const f = Math.min(1, (bossBlinkPhase - 0.16) / 0.22);
             const ease = 1 - Math.pow(1 - f, 3);
@@ -1045,6 +1306,42 @@ export function Arena3D({
         bossPos.x += bossVel.x * dt;
         bossPos.y = Math.max(0, bossPos.y + bossVel.y * dt);
         bossPos.z += bossVel.z * dt;
+
+        // 閃避觸發：沿 X 側向衝刺（會避開場地邊界）
+        if (vis.bossDodgeTriggerId !== prevDodgeTriggerId) {
+          prevDodgeTriggerId = vis.bossDodgeTriggerId;
+          if (snap.phase === 'fighting' && bossBlinkPhase <= 0) {
+            let dir = vis.bossDodgeDir >= 0 ? 1 : -1;
+            if (Math.abs(bossPos.x + dir * 2.4) > 5.2) dir = -dir;
+            bossDodgeFrom.copy(bossPos);
+            bossDodgeTo.set(
+              Math.max(-5.2, Math.min(5.2, bossPos.x + dir * 2.4)),
+              bossPos.y,
+              Math.max(-7, Math.min(-2.6, bossPos.z + (Math.random() - 0.5) * 0.8))
+            );
+            bossDodgeT = BOSS_DODGE_DUR;
+            bossDodgeLean = dir;
+            vfx.ring(bossPos.x, 0.07, bossPos.z, {
+              mode: 'ground',
+              color: new THREE.Color('#ffffff'),
+              r0: 0.4,
+              r1: 1.8,
+              life: 0.35,
+              thickness: 0.2,
+              intensity: 1.2,
+            });
+          }
+        }
+        if (bossDodgeT > 0) {
+          bossDodgeT = Math.max(0, bossDodgeT - dt);
+          const f = 1 - bossDodgeT / BOSS_DODGE_DUR;
+          const e = 1 - Math.pow(1 - f, 3);
+          bossPos.lerpVectors(bossDodgeFrom, bossDodgeTo, e);
+          bossVel.set(0, 0, 0);
+          bossTarget.copy(bossDodgeTo);
+          vfx.afterimage(bossPos, bossHeadY, tmpColor.set(boss.accent));
+          if (bossDodgeT === 0) bossNextMoveAt = vis.time + 0.9;
+        }
         const moveSpeed = Math.hypot(bossVel.x, bossVel.z);
 
         const targetFlightBlend = !isStaggered && !isIntroActive && bossPos.y > 0.2 ? Math.min(1, bossPos.y / 1.1) : 0;
@@ -1066,6 +1363,9 @@ export function Arena3D({
         }
 
         activeBossRoot.position.set(bossPos.x, bossPos.y, bossPos.z);
+        // 側閃時整個身體往移動方向傾斜
+        const dodgeLeanTarget = bossDodgeT > 0 ? -bossDodgeLean * 0.38 * Math.sin((1 - bossDodgeT / BOSS_DODGE_DUR) * Math.PI) : 0;
+        activeBossRoot.rotation.z += (dodgeLeanTarget - activeBossRoot.rotation.z) * Math.min(1, dt * 30);
 
         // Smooth shortest-angle yaw: face Player directly during Intro/Attack/Hover, or velocity while sprinting
         const playerYaw = Math.atan2(0 - bossPos.x, 5.4 - bossPos.z);
@@ -1078,7 +1378,11 @@ export function Arena3D({
         while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
         activeBossRoot.rotation.y += yawDiff * Math.min(1, dt * (isAwardMotion ? 14 : 7.5));
         bossLight.position.set(bossPos.x, bossPos.y + 3.6, bossPos.z + 2.2);
-        bossLight.intensity = isIntroActive
+        // 跪地時打一盞溫暖的金色聚光
+        bossLight.color.set(bossKneeling ? '#ffd9a0' : boss.color);
+        bossLight.intensity = bossKneeling
+          ? 14
+          : isIntroActive
           ? 10.5 + (introElapsed >= 1.54 ? 4.5 : 0)
           : isAttackBurst
             ? 12.5
@@ -1097,13 +1401,15 @@ export function Arena3D({
             if (introElapsed >= 1.54 && !introTearVfxFired) {
               introTearVfxFired = true;
               const tearPt = new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY + 0.25, bossPos.z + 0.65);
-              spawnBurst3D(tearPt, '#ffd166', 28, 6.8);
-              spawnShockwave3D(tearPt, '#ec5f74', 4.8);
+              vfx.confetti(tearPt, 80);
+              spawnShockwave3D(tearPt, '#ff5d6c', 4.8);
+              vfx.flash(tearPt.x, tearPt.y, tearPt.z + 1, new THREE.Color('#ffd27a'), 30, 0.5, 18);
             }
             if (introElapsed >= 1.88 && !introCheerVfxFired) {
               introCheerVfxFired = true;
               const cheerPt = new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY + 0.85, bossPos.z + 0.35);
-              spawnBurst3D(cheerPt, boss.color, 26, 6.2);
+              vfx.confetti(cheerPt, 60);
+              spawnBurst3D(cheerPt, '#ffd27a', 26, 6.2);
               spawnShockwave3D(cheerPt, '#ffd166', 5.6);
             }
           } else if (isAttackWindup) {
@@ -1114,8 +1420,12 @@ export function Arena3D({
             if (vis.bossAttackTriggerId !== prevAttackTriggerId) {
               prevAttackTriggerId = vis.bossAttackTriggerId;
               const tearPt = new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY + 0.25, bossPos.z + 0.65);
-              spawnBurst3D(tearPt, vis.bossAttackHeavy ? '#ec5f74' : '#ffd166', vis.bossAttackHeavy ? 32 : 22, 6.5);
-              spawnShockwave3D(tearPt, vis.bossAttackHeavy ? '#ec5f74' : boss.color, vis.bossAttackHeavy ? 5.2 : 3.8);
+              vfx.confetti(tearPt, vis.bossAttackHeavy ? 46 : 28);
+              spawnBurst3D(tearPt, vis.bossAttackHeavy ? '#ff5d6c' : '#ffd166', vis.bossAttackHeavy ? 30 : 20, 6.5);
+              spawnShockwave3D(tearPt, vis.bossAttackHeavy ? '#ff5d6c' : boss.accent, vis.bossAttackHeavy ? 5.2 : 3.8);
+              if (vis.bossAttackHeavy) {
+                vfx.ring(bossPos.x, 0.07, bossPos.z, { mode: 'ground', color: new THREE.Color('#ff4d5e'), r0: 0.6, r1: 7.5, life: 0.8, thickness: 0.12, intensity: 2.4 });
+              }
             }
           }
         }
@@ -1157,7 +1467,25 @@ export function Arena3D({
             const idleBreath = Math.sin(vis.time * 2.5);
             const flinch = vis.bossFlash > 0.06 ? vis.bossFlash : 0;
 
-            if (isStaggered) {
+            if (bossKneeling) {
+              // 單膝跪地（右膝著地、左腳踩地）＋右手按在胸口、低頭
+              const kneelDrop = Math.max(0.3, (customBossRig.headY - 0.35) * 0.27);
+              const sob = Math.sin(vis.time * 1.6);
+              customBossRig.body.position.y = -kneelDrop + sob * 0.012;
+              customBossRig.body.rotation.set(0, 0, 0);
+              setBoneDelta(b.root, 0.06, 0, 0);
+              setBoneDelta(b.spine, 0.2 + sob * 0.015, 0, 0);
+              setBoneDelta(b.chest, 0.12, 0, 0);
+              setBoneDelta(b.head, 0.42, 0.05, 0);
+              setBoneDelta(b.thighL, -1.4, 0, 0.06);
+              setBoneDelta(b.shinL, 1.45, 0, 0);
+              setBoneDelta(b.thighR, 0.12, 0, -0.04);
+              setBoneDelta(b.shinR, 1.55, 0, 0);
+              setBoneDelta(b.upperArmR, -0.4, 0.15, 1.42);
+              setBoneDelta(b.forearmR, 0, 1.95, 0);
+              setBoneDelta(b.upperArmL, -0.75, 0, -1.15);
+              setBoneDelta(b.forearmL, 0, -0.55, 0);
+            } else if (isStaggered) {
               // Hunched guard-break stagger pose on clean T-pose skeleton
               customBossRig.body.position.y = -0.26;
               customBossRig.body.rotation.set(0, 0, 0);
@@ -1273,7 +1601,7 @@ export function Arena3D({
             }
           }
 
-          customBossRig.shieldMesh.visible = snap.bossShield > 0;
+          customBossRig.shieldMesh.visible = snap.bossShield > 0 && !bossKneeling;
           if (snap.bossShield > 0) customBossRig.shieldMesh.rotation.y = -vis.time * 0.65;
 
           // Keep ground telegraph ring projected cleanly on the obsidian deck right under the flying Boss!
@@ -1288,7 +1616,7 @@ export function Arena3D({
                   ? 0xf5c451
                   : boss.color
           );
-          customBossRig.telegraphMat.opacity = 0.28 + intentRatio * 0.55;
+          customBossRig.telegraphMat.opacity = bossKneeling ? 0 : 0.28 + intentRatio * 0.55;
         } else if (bossRig) {
           bossRig.body.visible = true;
           if (isStaggered) {
@@ -1400,24 +1728,53 @@ export function Arena3D({
         }
       }
 
-      // 6. Trigger 3D Impact Bursts & Shockwaves at Boss Chest Core (tracks aerial Y!)
+      // 6. 首領氣場 + 戰鬥狀態轉換特效（命中特效改由投射物抵達時觸發，時間點與傷害同步）
       const bossCenterWorld = new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY, bossPos.z);
-      if (vis.bossFlash > 0.6 && prevBossFlash <= 0.6) {
-        const c = ringColor || boss.accent;
-        spawnBurst3D(bossCenterWorld, c, 24, 6.2);
-        spawnShockwave3D(bossCenterWorld, c, 4.6);
+      if (snap.phase === 'fighting' && bossBlinkPhase <= 0 && !isIntroActive) {
+        tmpColor.set(boss.accent);
+        vfx.bossAura(
+          tmpVec.set(bossPos.x, bossPos.y, bossPos.z),
+          bossHeadY,
+          tmpColor,
+          isStaggered ? 'stagger' : snap.bossEnraged ? 'enraged' : 'normal',
+          dt
+        );
       }
-      if (vis.parryFlash > 0.7 && prevParryFlash <= 0.7) {
-        const parryPt = new THREE.Vector3(0, 1.85, 4.2);
-        spawnBurst3D(parryPt, '#3fc07a', 26, 5.2);
-        spawnShockwave3D(parryPt, '#3fc07a', 3.8);
+      // 跪地的首領周圍，緩緩升起金色光點
+      if (bossKneeling && Math.random() < dt * (calm ? 5 : 12)) {
+        const a = Math.random() * Math.PI * 2;
+        const r = 0.8 + Math.random() * 1.4;
+        vfx.spawn({
+          x: bossPos.x + Math.cos(a) * r,
+          y: Math.random() * bossHeadY * 0.6,
+          z: bossPos.z + Math.sin(a) * r * 0.6,
+          vy: 0.35 + Math.random() * 0.5,
+          life: 1.6 + Math.random() * 1.2,
+          size: 0.05 + Math.random() * 0.05,
+          sizeEnd: 0.02,
+          color: tmpColor.set('#ffd27a'),
+          intensity: 1.8,
+          shape: 2,
+          rotation: 0,
+          flicker: 0.3,
+        });
       }
-      if (vis.playerFlash > 0.65 && prevPlayerFlash <= 0.65) {
-        spawnBurst3D(new THREE.Vector3(0, 1.8, 4.4), boss.color, 18, 4.6);
+
+      // 隊友 / 反彈造成的傷害沒有本地投射物：用小型閃光補上受擊回饋
+      if (vis.bossFlash > 0.6 && prevBossFlash <= 0.6 && vis.projectiles.length === 0) {
+        vfx.impact('arcane', bossCenterWorld, { scale: 0.55 });
+      }
+      if (snap.phase !== prevPhase) {
+        if (prevPhase === 'fighting' && (snap.phase === 'stage_clear' || snap.phase === 'victory')) {
+          vfx.impact('arcane', bossCenterWorld, { scale: 1.2, ult: true });
+          vfx.confetti(tmpVec.set(bossPos.x, bossPos.y + bossHeadY, bossPos.z + 0.6), 120);
+        }
+        if (snap.phase === 'fighting' && prevPhase !== 'fighting') {
+          vfx.clear();
+        }
+        prevPhase = snap.phase;
       }
       prevBossFlash = vis.bossFlash;
-      prevParryFlash = vis.parryFlash;
-      prevPlayerFlash = vis.playerFlash;
 
       // 7. 3D Seal-Break Orbs above Boss (raised above Boss Overhead HP Bar)
       const orbScreenCoords: Array<{ x: number; y: number; kanji: string; broken: boolean; next: boolean; color: string }> = [];
@@ -1445,7 +1802,16 @@ export function Arena3D({
 
             const pt = projectToHud(new THREE.Vector3(ox, oy, oz), wCss, hCss);
             if (pt.visible) {
-              orbScreenCoords.push({ x: pt.x, y: pt.y, kanji: def.kanji, broken: isBroken, next: isNext, color: def.color });
+              // 首領飛高時，破印珠標記不得跑進頂部首領窗下方以外的區域
+              const minY = wCss <= 760 ? 250 : wCss <= 1360 ? 230 : 180;
+              orbScreenCoords.push({
+                x: Math.max(30, Math.min(wCss - 30, pt.x)),
+                y: Math.max(minY, pt.y),
+                kanji: def.kanji,
+                broken: isBroken,
+                next: isNext,
+                color: ELEMENT_HEX[sId],
+              });
             }
           } else {
             om.visible = false;
@@ -1455,22 +1821,50 @@ export function Arena3D({
         for (const om of orbMeshes) om.visible = false;
       }
 
-      // 8. Sync 3D Projectiles (including Co-Op Teammate Spell Origins!)
+      // 8. 投射物：元素造型 + 每幀拖尾 + 抵達時觸發元素命中特效
       const aliveIds = new Set<number>();
+      let lightIdx = 0;
       for (const proj of vis.projectiles) {
         aliveIds.add(proj.id);
-        let mesh = activeProjectiles.get(proj.id);
-        if (!mesh) {
-          mesh = createProjectileMesh(proj.element, proj.color, proj.kind === 'ultimate', Boolean(proj.fromBoss), glowTex);
-          scene.add(mesh);
-          activeProjectiles.set(proj.id, mesh);
+        let entry = activeProjectiles.get(proj.id);
+        const fromBoss = Boolean(proj.fromBoss);
+        const isUlt = proj.kind === 'ultimate';
+        if (!entry) {
+          const built = createProjectileVisual(proj.element, proj.color, isUlt, fromBoss, neutralGlowTex, projGeos);
+          scene.add(built.group);
+          entry = {
+            group: built.group,
+            element: proj.element,
+            kind: proj.kind,
+            fromBoss,
+            fromSlot: proj.fromSlot,
+            isCrit: proj.isCrit,
+            powerScale: proj.powerScale,
+            parried: fromBoss && vis.parryFlash > 0.85,
+            missed: Boolean(proj.missed),
+            color: fromBoss ? new THREE.Color(boss.accent) : getPalette(proj.element).glow.clone(),
+            lastPos: new THREE.Vector3(),
+            dir: new THREE.Vector3(0, 0, -1),
+            spinners: built.spinners,
+            materials: built.materials,
+          };
+          activeProjectiles.set(proj.id, entry);
+          // 發射瞬間的手部噴發
+          if (!fromBoss) {
+            if (proj.fromSlot !== undefined) {
+              const spot = TEAMMATE_SPOTS[proj.fromSlot % TEAMMATE_SPOTS.length];
+              vfx.castRelease(tmpVec.set(spot[0], 1.7, spot[1]), bossCenterWorld, proj.element, isUlt);
+            } else {
+              vfx.castRelease(handsAnchor.position, bossCenterWorld, proj.element, isUlt);
+            }
+          }
         }
         const t = proj.progress;
-        let sxPos = 0;
-        let syPos = 1.75;
-        let szPos = 4.6;
+        let sxPos = handsAnchor.position.x;
+        let syPos = handsAnchor.position.y;
+        let szPos = handsAnchor.position.z;
 
-        if (proj.fromBoss) {
+        if (fromBoss) {
           sxPos = bossPos.x;
           syPos = bossPos.y + bossCoreY;
           szPos = bossPos.z + 0.8;
@@ -1481,366 +1875,291 @@ export function Arena3D({
           szPos = spot[1];
         }
 
-        const txPos = proj.fromBoss ? 0 : proj.targetX !== undefined ? proj.targetX : bossPos.x;
-        const tyPos = proj.fromBoss ? 1.85 : proj.targetY !== undefined ? proj.targetY : bossPos.y + bossCoreY;
-        const tzPos = proj.fromBoss ? 5.2 : proj.targetZ !== undefined ? proj.targetZ : bossPos.z;
-        const arcY = Math.sin(t * Math.PI) * 1.05;
-        const curveX = proj.fromBoss || proj.fromSlot !== undefined ? 0 : Math.sin(t * Math.PI) * (proj.id % 2 === 0 ? 0.55 : -0.55);
+        const txPos = fromBoss ? 0 : proj.targetX !== undefined ? proj.targetX : bossPos.x;
+        const tyPos = fromBoss ? 1.9 : proj.targetY !== undefined ? proj.targetY : bossPos.y + bossCoreY;
+        const tzPos = fromBoss ? handsAnchor.position.z - 0.4 : proj.targetZ !== undefined ? proj.targetZ : bossPos.z;
+        const arcY = Math.sin(t * Math.PI) * (fromBoss ? 1.4 : 1.05);
+        const curveX = fromBoss || proj.fromSlot !== undefined ? 0 : Math.sin(t * Math.PI) * (proj.id % 2 === 0 ? 0.55 : -0.55);
 
-        mesh.position.set(
+        tmpVec2.copy(entry.group.position);
+        entry.group.position.set(
           sxPos + (txPos - sxPos) * t + curveX,
           syPos + (tyPos - syPos) * t + arcY,
           szPos + (tzPos - szPos) * t
         );
-        mesh.rotation.z += dt * 7;
-        mesh.rotation.x += dt * 4;
-        mesh.scale.setScalar(0.88 + proj.powerScale * 0.25);
-      }
-      for (const [id, mesh] of activeProjectiles.entries()) {
-        if (!aliveIds.has(id)) {
-          scene.remove(mesh);
-          activeProjectiles.delete(id);
+        if (t > 0.001) {
+          entry.dir.copy(entry.group.position).sub(tmpVec2);
+          if (entry.dir.lengthSq() > 1e-8) {
+            entry.dir.normalize();
+            tmpVec.copy(entry.group.position).add(entry.dir);
+            entry.group.lookAt(tmpVec);
+          }
+        }
+        entry.lastPos.copy(entry.group.position);
+        const pulse = 1 + Math.sin(vis.time * 40 + proj.id) * 0.06;
+        entry.group.scale.setScalar((0.88 + proj.powerScale * 0.22) * pulse);
+        entry.spinners.forEach((sp, k) => {
+          sp.rotation.z += dt * (k % 2 ? -9 : 7);
+          sp.rotation.y += dt * 3;
+        });
+
+        vfx.projectileTrail(entry.element, entry.group.position, entry.dir, dt, {
+          ult: isUlt,
+          fromBoss,
+          color: entry.color,
+          time: vis.time + proj.id,
+        });
+
+        if (lightIdx < projLights.length) {
+          const l = projLights[lightIdx++];
+          l.position.copy(entry.group.position);
+          l.color.copy(entry.color);
+          l.intensity = isUlt ? 6 : 3.5;
         }
       }
+      for (let li = lightIdx; li < projLights.length; li++) projLights[li].intensity = 0;
 
-      // 9. Ultimate Beam
+      for (const [id, entry] of activeProjectiles.entries()) {
+        if (aliveIds.has(id)) continue;
+        // 投射物抵達：觸發命中特效
+        if (snap.phase === 'fighting' || snap.phase === 'stage_clear' || snap.phase === 'victory') {
+          if (entry.fromBoss) {
+            tmpVec.set(entry.lastPos.x, entry.lastPos.y, Math.min(entry.lastPos.z, handsAnchor.position.z - 0.3));
+            if (entry.parried) vfx.parry(tmpVec);
+            else vfx.playerHit(tmpVec, entry.color, entry.kind === 'ultimate');
+          } else if (entry.missed) {
+            vfx.whiff(entry.element, entry.lastPos);
+          } else {
+            const isUlt = entry.kind === 'ultimate';
+            vfx.impact(entry.element, entry.lastPos, {
+              scale: (isUlt ? 1.55 : 1) * (0.82 + Math.min(1.75, entry.powerScale) * 0.18),
+              crit: entry.isCrit,
+              ult: isUlt,
+            });
+          }
+        }
+        scene.remove(entry.group);
+        entry.materials.forEach((m) => m.dispose());
+        activeProjectiles.delete(id);
+      }
+
+      // 9. 奧義光束：從雙手直射首領核心
       if (vis.ultBeam > 0.02) {
         ultBeamGroup.visible = true;
-        const s = 0.55 + vis.ultBeam * 1.15;
-        ultBeamGroup.scale.set(s, s, 1);
-        ultBeamGroup.rotation.z = vis.time * 8.5;
-        (beamCore.material as THREE.MeshBasicMaterial).opacity = vis.ultBeam;
-        (beamOuter.material as THREE.MeshBasicMaterial).opacity = vis.ultBeam * 0.62;
+        const from = handsAnchor.position;
+        beamDir.copy(bossCenterWorld).sub(from);
+        const len = Math.max(0.5, beamDir.length());
+        beamDir.divideScalar(len);
+        ultBeamGroup.position.copy(from);
+        ultBeamGroup.quaternion.setFromUnitVectors(beamUp, beamDir);
+        const w = 0.55 + vis.ultBeam * 1.15;
+        ultBeamGroup.scale.set(w, len, w);
+        beamCoreMat.uniforms.uTime.value = vis.time;
+        beamOuterMat.uniforms.uTime.value = vis.time;
+        beamCoreMat.uniforms.uAlpha.value = Math.min(1, vis.ultBeam * 1.3);
+        beamOuterMat.uniforms.uAlpha.value = vis.ultBeam * 0.5;
+        vfx.beamStream(from, bossCenterWorld, vis.ultBeam, dt);
+        if (!prevUltBeamActive) {
+          vfx.impact('arcane', from, { scale: 0.8 });
+        }
+        if (Math.random() < dt * 14) {
+          vfx.spawn({
+            x: bossCenterWorld.x, y: bossCenterWorld.y, z: bossCenterWorld.z + 0.3,
+            life: 0.25, size: 0.6 + vis.ultBeam * 0.6, sizeEnd: 1.4, color: getPalette('arcane').core,
+            colorEnd: getPalette('arcane').deep, intensity: 2, shape: 2, rotation: Math.random(),
+          });
+        }
+        prevUltBeamActive = true;
       } else {
         ultBeamGroup.visible = false;
+        prevUltBeamActive = false;
       }
 
-      // 10. Particles & Shockwaves
-      for (let i = particles3D.length - 1; i >= 0; i--) {
-        const p = particles3D[i];
-        p.age += dt;
-        p.mesh.position.addScaledVector(p.vel, dt);
-        p.vel.y -= dt * 4.5;
-        p.mesh.rotation.x += dt * 5;
-        p.mesh.rotation.y += dt * 4;
-        const alpha = Math.max(0, 1 - p.age / p.maxAge);
-        (p.mesh.material as THREE.MeshBasicMaterial).opacity = alpha;
-        p.mesh.scale.setScalar(0.5 + alpha * 0.8);
-        if (p.age >= p.maxAge) {
-          scene.remove(p.mesh);
-          (p.mesh.material as THREE.Material).dispose();
-          particles3D.splice(i, 1);
-        }
-      }
+      // 10. 粒子模擬 + Bloom 後製渲染
+      vfx.update(dt, camera);
+      composer.render(dt);
 
-      for (let i = shockwaves3D.length - 1; i >= 0; i--) {
-        const sw = shockwaves3D[i];
-        sw.age += dt;
-        const frac = sw.age / sw.maxAge;
-        sw.mesh.scale.setScalar(0.4 + frac * sw.maxScale);
-        (sw.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 1 - frac);
-        if (sw.age >= sw.maxAge) {
-          scene.remove(sw.mesh);
-          sw.mesh.geometry.dispose();
-          (sw.mesh.material as THREE.Material).dispose();
-          shockwaves3D.splice(i, 1);
-        }
-      }
-
-      renderer.render(scene, camera);
-
-      // ---- 2D Crisp Projected In-Game Floating World HUD (Boss Overhead Bar, Teammates, Orbs, Damage) ----
+      // ---- 2D 投影 HUD（Undertale 像素風）：頭頂意圖、對話泡泡、隊友名牌、破印珠、準星、傷害數字 ----
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       hudCtx.save();
       hudCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
       hudCtx.clearRect(0, 0, wCss, hCss);
+      hudCtx.imageSmoothingEnabled = false;
+      const blink = Math.floor(vis.time * 4) % 2 === 0;
 
-      // Helper for rounded rect on Canvas
-      const roundRectPath = (x: number, y: number, w: number, h: number, r: number) => {
-        hudCtx.beginPath();
-        hudCtx.moveTo(x + r, y);
-        hudCtx.arcTo(x + w, y, x + w, y + h, r);
-        hudCtx.arcTo(x + w, y + h, x, y + h, r);
-        hudCtx.arcTo(x, y + h, x, y, r);
-        hudCtx.arcTo(x, y, x + w, y, r);
-        hudCtx.closePath();
+      /** 黑底白粗框（Undertale 視窗） */
+      const utBox = (x: number, y: number, w: number, h: number, border = '#ffffff', fill = '#000000', bw = 3) => {
+        x = Math.round(x);
+        y = Math.round(y);
+        w = Math.round(w);
+        h = Math.round(h);
+        hudCtx.fillStyle = border;
+        hudCtx.fillRect(x, y, w, h);
+        hudCtx.fillStyle = fill;
+        hudCtx.fillRect(x + bw, y + bw, w - bw * 2, h - bw * 2);
       };
 
-      // ---- 3D-Projected Floating Boss Overhead Bar (Follows Humanoid Boss X, Y, Z dynamically!) ----
-      const bossHudPt = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossHeadY + 0.35, bossPos.z), wCss, hCss);
-      if (bossHudPt.visible) {
-        const weakDef = SEALS[snap.bossWeakness];
-        const weakText = `弱點 ${weakDef.kanji} ${weakDef.gestureShort}`;
-        const hpText = `${snap.bossHp.toLocaleString()}/${snap.bossMaxHp.toLocaleString()}`;
+      /** 點陣字 + 像素外框（8 方向位移，不用 strokeText 才不會糊） */
+      const pixelText = (text: string, x: number, y: number, size: number, color: string, outline = '#000000', o = 2) => {
+        hudCtx.font = `${size}px ${PIXEL_FONT}`;
+        x = Math.round(x);
+        y = Math.round(y);
+        if (outline) {
+          hudCtx.fillStyle = outline;
+          for (let dx = -o; dx <= o; dx += o) {
+            for (let dy = -o; dy <= o; dy += o) {
+              if (dx || dy) hudCtx.fillText(text, x + dx, y + dy);
+            }
+          }
+        }
+        hudCtx.fillStyle = color;
+        hudCtx.fillText(text, x, y);
+      };
 
-        const bossDisplayTitle = snap.bossEnraged ? `🔥 ${boss.nameZh} [狂暴]` : boss.nameZh;
-        hudCtx.font = '700 13.5px "IBM Plex Sans", sans-serif';
-        const nameW = hudCtx.measureText(bossDisplayTitle).width;
-        hudCtx.font = '600 10.5px "IBM Plex Sans", sans-serif';
-        const pillW = hudCtx.measureText(weakText).width + 12;
-        hudCtx.font = '600 11px "IBM Plex Mono", monospace';
-        const hpW = hudCtx.measureText(hpText).width;
-
-        const isNarrowHud = wCss <= 760;
-        const topSafeY = isNarrowHud ? 108 : 66;
-        const sideSafeX = isNarrowHud ? 12 : 16;
-
-        const bw = Math.min(wCss - sideSafeX * 2, Math.max(isNarrowHud ? 250 : 296, nameW + pillW + hpW + 44));
-        const bh = 64;
-        const bx = Math.max(sideSafeX, Math.min(wCss - bw - sideSafeX, bossHudPt.x - bw / 2));
-        const by = Math.max(topSafeY, Math.min(hCss * (isNarrowHud ? 0.34 : 0.42), bossHudPt.y - bh));
-
-        // Gilded Imperial Obsidian Floating Boss Crest above Boss's head
-        roundRectPath(bx, by, bw, bh, 10);
-        const plateGrad = hudCtx.createLinearGradient(bx, by, bx, by + bh);
-        plateGrad.addColorStop(0, 'rgba(20, 13, 30, 0.88)');
-        plateGrad.addColorStop(1, 'rgba(10, 8, 18, 0.84)');
-        hudCtx.fillStyle = plateGrad;
-        hudCtx.fill();
-        hudCtx.strokeStyle = snap.bossStaggerSec > 0 ? 'rgba(91, 155, 255, 0.9)' : 'rgba(245, 200, 112, 0.45)';
-        hudCtx.lineWidth = 1.3;
-        hudCtx.stroke();
-
-        // Top champagne-gold hairline accent along Boss Crest
-        hudCtx.fillStyle = snap.bossStaggerSec > 0 ? '#5b9bff' : 'rgba(245, 200, 112, 0.72)';
-        hudCtx.fillRect(bx + 18, by, bw - 36, 1.5);
-
-        // Row 1: Boss Name + Weakness Pill + HP numeric
+      /** 白底黑字對話泡泡＋指向說話者的像素尾巴（Undertale 敵人台詞） */
+      const speechBubble = (text: string, anchorX: number, anchorY: number, size = 24, side: 'left' | 'right' = 'right') => {
+        hudCtx.font = `${size}px ${PIXEL_FONT}`;
+        const tw = Math.ceil(hudCtx.measureText(text).width);
+        const pad = Math.round(size * 0.6);
+        const bw = tw + pad * 2;
+        const bh = size + pad * 2 - 4;
+        let bx = side === 'right' ? anchorX + 26 : anchorX - 26 - bw;
+        bx = Math.max(12, Math.min(wCss - bw - 12, bx));
+        const by = Math.max(150, Math.min(hCss - 320, anchorY - bh / 2));
+        hudCtx.fillStyle = '#ffffff';
+        hudCtx.fillRect(Math.round(bx), Math.round(by), Math.round(bw), Math.round(bh));
+        // 尾巴：階梯狀像素三角
+        const tailY = Math.round(by + bh / 2 - 6);
+        for (let i = 0; i < 4; i++) {
+          if (side === 'right') hudCtx.fillRect(Math.round(bx) - (i + 1) * 4, tailY + i * 3, 4, 12 - i * 3);
+          else hudCtx.fillRect(Math.round(bx + bw) + i * 4, tailY + i * 3, 4, 12 - i * 3);
+        }
         hudCtx.textAlign = 'left';
         hudCtx.textBaseline = 'middle';
-        hudCtx.font = '700 13.5px "IBM Plex Sans", sans-serif';
-        hudCtx.fillStyle = snap.bossEnraged ? '#ff9b85' : '#fff8ea';
-        hudCtx.fillText(bossDisplayTitle, bx + 11, by + 16);
+        hudCtx.fillStyle = '#000000';
+        hudCtx.fillText(text, Math.round(bx + pad), Math.round(by + bh / 2 + 1));
+      };
 
-        // Weakness pill right beside Boss Name
-        const pillX = bx + 18 + nameW;
-        roundRectPath(pillX, by + 7, pillW, 18, 999);
-        hudCtx.fillStyle = weakDef.softBg;
-        hudCtx.fill();
-        hudCtx.strokeStyle = weakDef.color;
-        hudCtx.lineWidth = 1;
-        hudCtx.stroke();
-        hudCtx.font = '600 10.5px "IBM Plex Sans", sans-serif';
-        hudCtx.fillStyle = '#ffffff';
-        hudCtx.fillText(weakText, pillX + 6, by + 16);
+      hudCtx.textAlign = 'center';
+      hudCtx.textBaseline = 'middle';
 
-        // HP Text right-aligned
-        hudCtx.textAlign = 'right';
-        hudCtx.font = '600 11px "IBM Plex Mono", monospace';
-        hudCtx.fillStyle = 'rgba(255, 240, 210, 0.92)';
-        hudCtx.fillText(hpText, bx + bw - 10, by + 16);
-
-        // Row 2: Boss Gradient HP Bar (+ Shield bar if active)
-        const barX = bx + 11;
-        const barY = by + 30;
-        const barW = bw - 22;
-        const barH = 9;
-        const hpRatio = Math.max(0, Math.min(1, snap.bossHp / Math.max(1, snap.bossMaxHp)));
-
-        roundRectPath(barX, barY, barW, barH, 4.5);
-        hudCtx.fillStyle = 'rgba(255, 255, 255, 0.12)';
-        hudCtx.fill();
-
-        if (hpRatio > 0) {
-          const fillW = Math.max(6, barW * hpRatio);
-          roundRectPath(barX, barY, fillW, barH, 4.5);
-          if (snap.bossStaggerSec > 0) {
-            hudCtx.fillStyle = '#5b9bff';
-          } else {
-            const hpGrad = hudCtx.createLinearGradient(barX, barY, barX + fillW, barY);
-            hpGrad.addColorStop(0, '#c82333');
-            hpGrad.addColorStop(0.65, boss.color);
-            hpGrad.addColorStop(1, '#f5c86b');
-            hudCtx.fillStyle = hpGrad;
+      // 首領頭頂：意圖方塊 + 8 格倒數
+      if (snap.phase === 'fighting' && !isIntroActive) {
+        const headPt = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossHeadY + 0.6, bossPos.z), wCss, hCss);
+        if (headPt.visible) {
+          const kind = snap.intent.kind;
+          const remaining = Math.max(0, snap.intent.remainingSec);
+          const ratio = isStaggered
+            ? Math.max(0, Math.min(1, snap.bossStaggerSec / 4.8))
+            : 1 - Math.max(0, Math.min(1, remaining / Math.max(0.1, snap.intent.durationSec)));
+          const urgent = !isStaggered && remaining <= 1.6 && (kind === 'attack' || kind === 'heavy');
+          const col = isStaggered
+            ? '#3fb2ff'
+            : kind === 'heavy'
+              ? '#ff2a2a'
+              : kind === 'seal_break'
+                ? '#ffe11a'
+                : kind === 'barrier'
+                  ? '#3fb2ff'
+                  : '#ffffff';
+          const glyph = isStaggered ? '破' : kind === 'heavy' ? '!' : kind === 'seal_break' ? '印' : kind === 'barrier' ? '盾' : '擊';
+          const cx = Math.round(Math.max(30, Math.min(wCss - 30, headPt.x)));
+          const cy = Math.round(Math.max(wCss <= 760 ? 230 : 190, headPt.y));
+          const showGlyph = !urgent || blink;
+          utBox(cx - 18, cy - 18, 36, 36, col);
+          if (showGlyph) pixelText(glyph, cx, cy + 1, 24, col, '');
+          // 8 格倒數
+          const segs = 8;
+          const filled = Math.round(ratio * segs);
+          for (let i = 0; i < segs; i++) {
+            hudCtx.fillStyle = i < filled ? col : '#333333';
+            hudCtx.fillRect(cx - 24 + i * 6, cy + 24, 4, 6);
           }
-          hudCtx.fill();
+          if (urgent || kind === 'heavy' || isStaggered) {
+            const label = isStaggered ? `破防 ${snap.bossStaggerSec.toFixed(1)}s` : `${kind === 'heavy' ? '重擊' : '攻擊'} ${remaining.toFixed(1)}s`;
+            pixelText(label, cx, cy + 46, 12, col);
+          }
         }
-
-        if (snap.bossShield > 0) {
-          const shRatio = Math.min(1, snap.bossShield / Math.max(160, snap.bossMaxHp * 0.25));
-          roundRectPath(barX, barY, Math.max(6, barW * shRatio), 3, 2);
-          hudCtx.fillStyle = '#7ec8ff';
-          hudCtx.fill();
-        }
-
-        // Row 3: Next Action / Intent Countdown (Icon + Text — never color alone!)
-        hudCtx.textAlign = 'left';
-        hudCtx.font = '600 11.5px "IBM Plex Sans", sans-serif';
-        const isDanger = snap.intent.kind === 'heavy' || snap.intent.kind === 'seal_break';
-        hudCtx.fillStyle = isIntroActive
-          ? '#ffd166'
-          : snap.bossStaggerSec > 0
-            ? '#7dd3fc'
-            : isDanger
-              ? '#ffd166'
-              : 'rgba(245, 240, 232, 0.9)';
-        const intentGlyph =
-          snap.intent.kind === 'heavy'
-            ? '⚠ '
-            : snap.intent.kind === 'seal_break'
-              ? '✦ '
-              : snap.intent.kind === 'barrier'
-                ? '🛡 '
-                : '▸ ';
-        const intentLabel = isIntroActive
-          ? '✦ BOSS 登場 · 再拔一獎儀式'
-          : snap.bossStaggerSec > 0
-            ? `⚡ 破防中 STAGGER (+50% 增傷)`
-            : `${intentGlyph}${snap.intent.nameZh}${snap.bossShield > 0 ? ` · 🛡 護盾 ${snap.bossShield}` : ''}`;
-        hudCtx.fillText(intentLabel, bx + 11, by + 51);
-
-        hudCtx.textAlign = 'right';
-        hudCtx.font = '600 11.5px "IBM Plex Mono", monospace';
-        hudCtx.fillText(
-          isIntroActive
-            ? `${Math.max(0, vis.bossIntroSec).toFixed(1)}s`
-            : snap.bossStaggerSec > 0
-              ? `${snap.bossStaggerSec.toFixed(1)}s`
-              : `${Math.max(0, snap.intent.remainingSec).toFixed(1)}s`,
-          bx + bw - 10,
-          by + 51
-        );
       }
 
-      // Dramatic 「再拔一獎！」 Floating Callout during Boss Intro & Tear Attack
+      // 首領台詞泡泡：「校方欺我太甚……」/「再拔一獎！」
       const showIntroShout = isIntroActive && introElapsed >= 1.52 && introElapsed <= 3.68;
       const showAttackShout = isAttackBurst && attackElapsed >= 0.04 && attackElapsed <= 1.22;
-      if (showIntroShout || showAttackShout) {
-        const calloutPt = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossHeadY - 0.15, bossPos.z + 0.5), wCss, hCss);
-        if (calloutPt.visible) {
-          const localAge = showIntroShout ? introElapsed - 1.52 : attackElapsed - 0.04;
-          const popScale = Math.min(1.0, 0.72 + Math.sin(Math.min(1, localAge * 7) * Math.PI * 0.5) * 0.34);
-          const fadeOut = showIntroShout
-            ? Math.min(1, (3.68 - introElapsed) * 2.5)
-            : Math.min(1, (1.22 - attackElapsed) * 3.0);
-          const cx = Math.max(120, Math.min(wCss - 120, calloutPt.x));
-          const cy = Math.max(145, Math.min(hCss * 0.52, calloutPt.y + 42));
-          hudCtx.save();
-          hudCtx.translate(cx, cy);
-          hudCtx.scale(popScale, popScale);
-          hudCtx.globalAlpha = Math.max(0, Math.min(1, fadeOut));
-
-          const text = showIntroShout
-            ? '「再拔一獎！！」'
-            : vis.bossAttackName
-              ? `「再拔一獎！」 · ${vis.bossAttackName}`
-              : '「再拔一獎！」';
-          hudCtx.font = '800 19px "IBM Plex Sans", sans-serif';
-          const tw = hudCtx.measureText(text).width;
-          const pw = tw + 34;
-          const ph = 38;
-          roundRectPath(-pw / 2, -ph / 2, pw, ph, 19);
-          hudCtx.fillStyle = 'rgba(14, 10, 22, 0.86)';
-          hudCtx.fill();
-          hudCtx.strokeStyle = '#ffd166';
-          hudCtx.lineWidth = 2;
-          hudCtx.stroke();
-
-          hudCtx.textAlign = 'center';
-          hudCtx.textBaseline = 'middle';
-          hudCtx.fillStyle = '#ffd166';
-          hudCtx.fillText(text, 0, 1);
-          hudCtx.restore();
-        }
-      } else if (isIntroActive && introElapsed < 1.52) {
-        const subPt = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY + 0.8, bossPos.z + 0.5), wCss, hCss);
-        if (subPt.visible) {
-          const cx = Math.max(130, Math.min(wCss - 130, subPt.x));
-          const cy = Math.max(145, Math.min(hCss * 0.55, subPt.y));
-          hudCtx.save();
-          const text = '「校方欺我太甚……」';
-          hudCtx.font = '600 14px "IBM Plex Sans", sans-serif';
-          const tw = hudCtx.measureText(text).width;
-          const pw = tw + 26;
-          const ph = 30;
-          roundRectPath(cx - pw / 2, cy - ph / 2, pw, ph, 15);
-          hudCtx.fillStyle = 'rgba(10, 14, 26, 0.78)';
-          hudCtx.fill();
-          hudCtx.strokeStyle = 'rgba(255, 209, 102, 0.55)';
-          hudCtx.lineWidth = 1.2;
-          hudCtx.stroke();
-          hudCtx.textAlign = 'center';
-          hudCtx.textBaseline = 'middle';
-          hudCtx.fillStyle = '#f8fafc';
-          hudCtx.fillText(text, cx, cy + 0.5);
-          hudCtx.restore();
+      const mouthPt = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossHeadY - 0.35, bossPos.z), wCss, hCss);
+      if (mouthPt.visible) {
+        const side: 'left' | 'right' = mouthPt.x > wCss * 0.62 ? 'left' : 'right';
+        if (showIntroShout || showAttackShout) {
+          const big = showIntroShout ? '再拔一獎！！' : '再拔一獎！';
+          // 震動感：每 2 幀位移 1px
+          const jx = Math.floor(vis.time * 30) % 2;
+          speechBubble(big, mouthPt.x + jx, mouthPt.y, 36, side);
+          if (showAttackShout && vis.bossAttackName) {
+            const by = Math.max(150, Math.min(hCss - 320, mouthPt.y - 31)) + 66;
+            const lx = side === 'right' ? Math.min(wCss - 160, mouthPt.x + 26) : Math.max(12, mouthPt.x - 26 - 200);
+            hudCtx.textAlign = 'left';
+            pixelText(`* ${vis.bossAttackName}`, lx, by, 24, '#ffe11a');
+            hudCtx.textAlign = 'center';
+          }
+        } else if (isIntroActive && introElapsed < 1.52) {
+          const full = '校方欺我太甚……';
+          const n = Math.min(full.length, Math.floor(introElapsed * 14));
+          if (n > 0) speechBubble(full.slice(0, n), mouthPt.x, mouthPt.y, 24, side);
         }
       }
 
-      // Projected Co-Op Teammate Nameplates
+      // 隊友名牌
       for (const item of teammateScreenLabels) {
         const { x, y, mate } = item;
-        const label = `${mate.isHost ? '★ ' : ''}${mate.name}`;
-        hudCtx.font = '600 11px "IBM Plex Sans", sans-serif';
-        hudCtx.textAlign = 'center';
-        hudCtx.textBaseline = 'middle';
-        roundRectPath(x - 46, y - 20, 92, 26, 5);
-        hudCtx.fillStyle = 'rgba(8, 12, 22, 0.78)';
-        hudCtx.fill();
-        hudCtx.strokeStyle = mate.color;
-        hudCtx.lineWidth = 1.2;
-        hudCtx.stroke();
-        hudCtx.fillStyle = '#ffffff';
-        hudCtx.fillText(label, x, y - 10);
+        const label = `${mate.isHost ? '★' : ''}${mate.name}`;
+        hudCtx.font = `12px ${PIXEL_FONT}`;
+        const w = Math.max(84, Math.ceil(hudCtx.measureText(label).width) + 20);
+        utBox(x - w / 2, y - 26, w, 32, mate.color, '#000000', 2);
+        pixelText(label, x, y - 15, 12, '#ffffff', '');
         const hpRatio = Math.max(0, Math.min(1, mate.hp / Math.max(1, mate.maxHp)));
-        hudCtx.fillStyle = 'rgba(255,255,255,0.2)';
-        hudCtx.fillRect(x - 38, y - 1, 76, 3.5);
-        hudCtx.fillStyle = '#3fc07a';
-        hudCtx.fillRect(x - 38, y - 1, 76 * hpRatio, 3.5);
+        const bw = w - 16;
+        hudCtx.fillStyle = '#ff0000';
+        hudCtx.fillRect(Math.round(x - bw / 2), y - 4, Math.round(bw), 4);
+        hudCtx.fillStyle = '#ffff00';
+        hudCtx.fillRect(Math.round(x - bw / 2), y - 4, Math.round(bw * hpRatio), 4);
       }
 
-      // Boss Teleport Blink Callout Tag
-      if (bossBlinkBannerSec > 0 && snap.phase === 'fighting') {
+      // 首領瞬移提示
+      if (bossBlinkBannerSec > 0 && snap.phase === 'fighting' && blink) {
         const blPt = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY + 0.9, bossPos.z + 0.4), wCss, hCss);
-        if (blPt.visible) {
-          hudCtx.save();
-          hudCtx.globalAlpha = Math.min(1, bossBlinkBannerSec * 2.2);
-          hudCtx.font = '700 13px "IBM Plex Mono", "IBM Plex Sans", sans-serif';
-          hudCtx.textAlign = 'center';
-          hudCtx.fillStyle = '#7ec8ff';
-          hudCtx.fillText(bossPos.y > 0.6 ? '⚡ 空中瞬移 BLINK!' : '⚡ 瞬移 BLINK!', blPt.x, blPt.y);
-          hudCtx.restore();
-        }
+        if (blPt.visible) pixelText(bossPos.y > 0.6 ? '* 空中瞬移！' : '* 瞬移！', blPt.x, blPt.y, 24, '#3fb2ff');
       }
 
-      // Projected Seal-Break Orbs
+      // 破印珠
       if (orbScreenCoords.length > 0) {
-        const bossTop = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossHeadY + 2.15, bossPos.z), wCss, hCss);
+        const bossTop = projectToHud(new THREE.Vector3(bossPos.x, bossPos.y + bossHeadY + 2.2, bossPos.z), wCss, hCss);
         if (bossTop.visible) {
-          hudCtx.font = '600 12px "IBM Plex Sans", sans-serif';
-          hudCtx.fillStyle = '#f5c451';
-          hudCtx.textAlign = 'center';
-          hudCtx.fillText('依序結出破印手勢！', bossTop.x, Math.max(58, bossTop.y));
+          const ty = Math.max(wCss <= 760 ? 214 : wCss <= 1360 ? 194 : 144, Math.min(orbScreenCoords[0].y - 44, bossTop.y));
+          hudCtx.font = `24px ${PIXEL_FONT}`;
+          const text = '* 依序結出破印手勢！';
+          const tw = Math.ceil(hudCtx.measureText(text).width) + 24;
+          utBox(bossTop.x - tw / 2, ty - 20, tw, 40, '#ffe11a');
+          pixelText(text, bossTop.x, ty + 1, 24, '#ffe11a', '');
         }
         for (const o of orbScreenCoords) {
-          hudCtx.beginPath();
-          hudCtx.arc(o.x, o.y, o.next ? 17 : 13.5, 0, Math.PI * 2);
-          hudCtx.fillStyle = o.broken ? 'rgba(63,192,122,0.28)' : 'rgba(10,12,18,0.78)';
-          hudCtx.fill();
-          hudCtx.strokeStyle = o.broken ? '#3fc07a' : o.next ? '#ffffff' : o.color;
-          hudCtx.lineWidth = o.next ? 2.4 : 1.5;
-          hudCtx.stroke();
-
-          hudCtx.font = '700 13px "IBM Plex Sans", sans-serif';
-          hudCtx.fillStyle = o.broken ? '#3fc07a' : '#ffffff';
-          hudCtx.textAlign = 'center';
-          hudCtx.textBaseline = 'middle';
-          hudCtx.fillText(o.broken ? '✓' : o.kanji, o.x, o.y + 0.5);
+          const R = o.next ? 20 : 16;
+          const border = o.broken ? '#2ee06a' : o.next ? (blink ? '#ffffff' : '#ffe11a') : o.color;
+          utBox(o.x - R, o.y - R, R * 2, R * 2, border, o.broken ? '#0c3a1a' : '#000000', o.next ? 3 : 2);
+          pixelText(o.broken ? '✓' : o.kanji, o.x, o.y + 1, 24, o.broken ? '#2ee06a' : '#ffffff', '');
+          if (o.next && blink) {
+            // 愛心游標指向下一顆
+            hudCtx.fillStyle = '#ff0000';
+            const hx = Math.round(o.x - 4);
+            const hy = Math.round(o.y + R + 6);
+            hudCtx.fillRect(hx, hy, 3, 3);
+            hudCtx.fillRect(hx + 5, hy, 3, 3);
+            hudCtx.fillRect(hx - 1, hy + 2, 10, 3);
+            hudCtx.fillRect(hx + 1, hy + 5, 6, 2);
+            hudCtx.fillRect(hx + 3, hy + 7, 2, 2);
+          }
         }
       }
 
-      // Boss Stagger Tag
-      if (snap.bossStaggerSec > 0) {
-        const bPt = projectToHud(new THREE.Vector3(bossPos.x, 0.7, bossPos.z + 0.8), wCss, hCss);
-        if (bPt.visible) {
-          hudCtx.font = '700 13px "IBM Plex Mono", monospace';
-          hudCtx.fillStyle = '#5b9bff';
-          hudCtx.textAlign = 'center';
-          hudCtx.fillText(`STAGGERED · ${snap.bossStaggerSec.toFixed(1)}s (+50% DMG)`, bPt.x, bPt.y);
-        }
-      }
-
-      // ---- 3D AUTO-AIM SYSTEM: Smoothly tracks & locks onto moving / flying / teleporting Boss Core! ----
+      // ---- 自動瞄準：平滑追蹤移動 / 飛行 / 瞬移中的首領核心 ----
       const bossCoreWorld = new THREE.Vector3(bossPos.x, bossPos.y + bossCoreY, bossPos.z + 0.65);
       const bossCorePt = projectToHud(bossCoreWorld, wCss, hCss);
 
@@ -1850,8 +2169,8 @@ export function Arena3D({
       aimSmooth.x += (rawAimX - aimSmooth.x) * Math.min(1, dt * 14);
       aimSmooth.y += (rawAimY - aimSmooth.y) * Math.min(1, dt * 14);
 
-      const retX = aimSmooth.x * wCss;
-      const retY = aimSmooth.y * hCss;
+      const retX = Math.round(aimSmooth.x * wCss);
+      const retY = Math.round(aimSmooth.y * hCss);
 
       const distToCore = bossCorePt.visible ? Math.hypot(retX - bossCorePt.x, retY - bossCorePt.y) : 0;
       const aimQuality: AimState['quality'] = distToCore <= 64 ? 'core' : 'body';
@@ -1863,187 +2182,101 @@ export function Arena3D({
         worldZ: bossPos.z,
       };
 
-      // Draw subtle Boss Core Sweet-Spot Diamond on the Boss Chest
-      if (bossCorePt.visible && snap.phase === 'fighting') {
-        hudCtx.save();
-        hudCtx.translate(bossCorePt.x, bossCorePt.y);
-        hudCtx.rotate(Math.PI / 4 + vis.time * 0.8);
-        const dSize = aimQuality === 'core' ? 11 : 8;
-        hudCtx.strokeStyle = aimQuality === 'core' ? '#ffd166' : 'rgba(255, 255, 255, 0.45)';
-        hudCtx.lineWidth = aimQuality === 'core' ? 2 : 1.2;
-        hudCtx.strokeRect(-dSize, -dSize, dSize * 2, dSize * 2);
-        hudCtx.restore();
-      }
+      const showReticle = bossCorePt.visible && snap.phase === 'fighting' && !isIntroActive;
+      const retColor = aimQuality === 'core' ? '#ffe11a' : '#ffffff';
 
-      // Subtle charge sightline only while parting hands to launch
-      if (cp > 0.04) {
+      // 蓄力：從雙手到準星的像素點線
+      if (cp > 0.04 && showReticle) {
         const handPt = projectToHud(handsAnchor.position, wCss, hCss);
         if (handPt.visible) {
-          hudCtx.save();
-          hudCtx.strokeStyle = aimQuality === 'core' ? 'rgba(255, 209, 102, 0.55)' : 'rgba(91, 155, 255, 0.45)';
-          hudCtx.lineWidth = 1.6;
-          hudCtx.setLineDash([5, 6]);
-          hudCtx.beginPath();
-          hudCtx.moveTo(handPt.x, handPt.y);
-          hudCtx.lineTo(retX, retY);
-          hudCtx.stroke();
-          hudCtx.restore();
+          const dx = retX - handPt.x;
+          const dy = retY - handPt.y;
+          const len = Math.hypot(dx, dy);
+          const steps = Math.floor(len / 12);
+          const offset = Math.floor(vis.time * 20) % 3;
+          hudCtx.fillStyle = retColor;
+          for (let i = 0; i < steps; i++) {
+            if ((i + offset) % 3 === 0) continue;
+            const t = i / steps;
+            hudCtx.fillRect(Math.round(handPt.x + dx * t) - 2, Math.round(handPt.y + dy * t) - 2, 4, 4);
+          }
         }
       }
 
-      // Draw Crisp Auto-Lock Arcane Crosshair Reticle
-      if (bossCorePt.visible) {
+      if (showReticle) {
         const isCore = aimQuality === 'core';
-        const retColor = isCore ? '#ffd166' : '#5b9bff';
-        const baseR = isCore ? 20 : 25;
-        const r = Math.max(12, baseR - cp * 7);
-
-        hudCtx.save();
-        hudCtx.translate(retX, retY);
-
-        // Rotating 4 corner lock-on arcs
-        hudCtx.save();
-        hudCtx.rotate(vis.time * (isCore ? 2.4 : 1.1));
-        hudCtx.strokeStyle = retColor;
-        hudCtx.lineWidth = isCore ? 2.4 : 1.8;
-        for (let k = 0; k < 4; k++) {
-          const a0 = (k * Math.PI) / 2 + 0.22;
-          const a1 = (k * Math.PI) / 2 + Math.PI / 2 - 0.22;
-          hudCtx.beginPath();
-          hudCtx.arc(0, 0, r, a0, a1);
-          hudCtx.stroke();
+        const r = Math.round(Math.max(14, (isCore ? 20 : 26) - cp * 8));
+        const k = Math.round(r * 0.45);
+        const t = 3;
+        hudCtx.fillStyle = '#000000';
+        // 黑色描邊
+        for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]] as const) {
+          const ox = retX + sx * r;
+          const oy = retY + sy * r;
+          hudCtx.fillRect(sx < 0 ? ox - 1 : ox - k - 1, oy - 1 - (sy > 0 ? t - 1 : 0), k + 2, t + 2);
+          hudCtx.fillRect(ox - 1 - (sx > 0 ? t - 1 : 0), sy < 0 ? oy - 1 : oy - k - 1, t + 2, k + 2);
         }
-        hudCtx.restore();
-
-        // Crisp 4 crosshair ticks + center dot
-        hudCtx.strokeStyle = retColor;
-        hudCtx.lineWidth = 1.4;
-        const tIn = r + 3;
-        const tOut = r + 9;
-        hudCtx.beginPath();
-        hudCtx.moveTo(-tOut, 0); hudCtx.lineTo(-tIn, 0);
-        hudCtx.moveTo(tIn, 0); hudCtx.lineTo(tOut, 0);
-        hudCtx.moveTo(0, -tOut); hudCtx.lineTo(0, -tIn);
-        hudCtx.moveTo(0, tIn); hudCtx.lineTo(0, tOut);
-        hudCtx.stroke();
-
-        hudCtx.beginPath();
-        hudCtx.arc(0, 0, isCore ? 3.2 : 2.4, 0, Math.PI * 2);
         hudCtx.fillStyle = retColor;
-        hudCtx.fill();
-
-        // Micro lock-on status label
-        hudCtx.font = '600 10.5px "IBM Plex Mono", "IBM Plex Sans", sans-serif';
-        hudCtx.textAlign = 'center';
-        hudCtx.textBaseline = 'top';
-        hudCtx.fillStyle = retColor;
-        hudCtx.fillText(isCore ? '◎ 自動鎖定' : '◎ 追蹤目標', 0, r + 13);
-        hudCtx.restore();
+        for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]] as const) {
+          const ox = retX + sx * r;
+          const oy = retY + sy * r;
+          hudCtx.fillRect(sx < 0 ? ox : ox - k, oy - (sy > 0 ? t - 1 : 0), k, t);
+          hudCtx.fillRect(ox - (sx > 0 ? t - 1 : 0), sy < 0 ? oy : oy - k, t, k);
+        }
+        if (!isCore || blink) {
+          hudCtx.fillStyle = '#000000';
+          hudCtx.fillRect(retX - 4, retY - 4, 8, 8);
+          hudCtx.fillStyle = isCore ? '#ff0000' : retColor;
+          hudCtx.fillRect(retX - 2, retY - 2, 4, 4);
+        }
+        if (cp > 0.04) {
+          // 蓄力：準星下方 10 格
+          const segs = 10;
+          const filled = Math.round(cp * segs);
+          for (let i = 0; i < segs; i++) {
+            hudCtx.fillStyle = i < filled ? retColor : '#333333';
+            hudCtx.fillRect(retX - 25 + i * 5, retY + r + 8, 4, 5);
+          }
+        }
+        pixelText(isCore ? 'LOCK' : 'AIM', retX, retY + r + (cp > 0.04 ? 26 : 16), 12, retColor);
       }
 
-      // Floating Combat Numbers (tracks moving Humanoid Boss X/Z!)
+      // 浮動戰鬥數字（首領側延遲 0.26s 出現，與投射物命中同步；附 Undertale 式迷你血條）
       for (const f of vis.floats) {
-        const alpha = Math.max(0, 1 - Math.pow(f.age / f.maxAge, 1.8));
         const isBossSide = f.x > 0.5;
+        const reveal = isBossSide ? 0.26 : 0;
+        const age = f.age - reveal;
+        if (age < 0) continue;
+        const life = Math.max(0.2, f.maxAge - reveal);
+        const t = Math.min(1, age / life);
+        if (t > 0.72 && Math.floor(vis.time * 16) % 2 === 0) continue; // 消失前閃爍
+        // Undertale 式小彈跳
+        const bounce = age < 0.3 ? -Math.sin((age / 0.3) * Math.PI) * 14 : 0;
+        // f.y：引擎給的螢幕縱向位置（越小越高），換算成世界高度避免多個數字疊在一起
+        const yOff = (0.38 - f.y) * 6;
         const anchor = isBossSide
-          ? new THREE.Vector3(bossPos.x + (f.x - 0.74) * 5, bossPos.y + bossCoreY + 0.8 + f.age * 1.4, bossPos.z + 1.0)
-          : new THREE.Vector3((f.x - 0.24) * 5, 2.25 + f.age * 1.0, 4.2);
+          ? new THREE.Vector3(bossPos.x + (f.x - 0.74) * 5, bossPos.y + bossCoreY + 0.8 + yOff + age * 0.9, bossPos.z + 1.0)
+          : new THREE.Vector3((f.x - 0.24) * 5, 2.25 + yOff * 0.6 + age * 0.8, 4.2);
         const pt = projectToHud(anchor, wCss, hCss);
         if (!pt.visible) continue;
 
-        hudCtx.save();
-        hudCtx.globalAlpha = alpha;
-        hudCtx.font = `700 ${Math.round(20 * f.scale)}px "IBM Plex Sans", sans-serif`;
-        hudCtx.textAlign = 'center';
-        hudCtx.fillStyle = 'rgba(0,0,0,0.75)';
-        hudCtx.fillText(f.text, pt.x + 1.5, pt.y + 1.5);
-        hudCtx.fillStyle = f.color;
-        hudCtx.fillText(f.text, pt.x, pt.y);
-        if (f.subtext) {
-          hudCtx.font = '500 11px "IBM Plex Mono", "IBM Plex Sans", sans-serif';
-          hudCtx.fillStyle = 'rgba(255,255,255,0.92)';
-          hudCtx.fillText(f.subtext, pt.x, pt.y + 18);
+        const isNumber = /^[-+]\d/.test(f.text);
+        const big = f.scale >= 1.3;
+        const size = isNumber ? (big ? 48 : 36) : big ? 24 : 24;
+        const color = isNumber && isBossSide && f.text.startsWith('-') ? (big ? '#ffe11a' : '#ff2a2a') : f.color;
+        pixelText(f.text, pt.x, pt.y + bounce, size, color, '#000000', size >= 36 ? 3 : 2);
+        if (f.subtext) pixelText(f.subtext, pt.x, pt.y + bounce + size * 0.5 + 12, 12, '#ffffff', '#000000', 2);
+        if (isNumber && isBossSide && f.text.startsWith('-')) {
+          const hpRatio = Math.max(0, Math.min(1, snap.bossHp / Math.max(1, snap.bossMaxHp)));
+          const bw = 96;
+          const by = Math.round(pt.y + bounce + size * 0.5 + (f.subtext ? 26 : 10));
+          hudCtx.fillStyle = '#000000';
+          hudCtx.fillRect(Math.round(pt.x - bw / 2) - 2, by - 2, bw + 4, 12);
+          hudCtx.fillStyle = '#404040';
+          hudCtx.fillRect(Math.round(pt.x - bw / 2), by, bw, 8);
+          hudCtx.fillStyle = '#00ff00';
+          hudCtx.fillRect(Math.round(pt.x - bw / 2), by, Math.round(bw * hpRatio), 8);
         }
-        hudCtx.restore();
-      }
-
-      // Ready / Stage Clear / Victory / Defeat Gilded Story Banner (Safe-area clamped across portrait & ultrawide)
-      if (snap.phase !== 'fighting') {
-        const isReady = snap.phase === 'ready';
-        const isCompact = wCss <= 760;
-        const bannerW = Math.min(wCss - (isCompact ? 24 : 40), 560);
-        const bannerH = isReady ? (isCompact ? 106 : 102) : (isCompact ? 118 : 114);
-        const minBannerY = isCompact ? 184 : 138;
-        const maxBannerY = Math.max(minBannerY, hCss - (isCompact ? 286 : 184) - bannerH);
-        const desiredY = isReady ? hCss * (isCompact ? 0.42 : 0.54) : hCss * 0.42;
-        const bannerY = Math.max(minBannerY, Math.min(maxBannerY, desiredY));
-        const bannerX = (wCss - bannerW) / 2;
-
-        roundRectPath(bannerX, bannerY, bannerW, bannerH, 12);
-        const bgGrad = hudCtx.createLinearGradient(bannerX, bannerY, bannerX, bannerY + bannerH);
-        bgGrad.addColorStop(0, 'rgba(22, 13, 32, 0.9)');
-        bgGrad.addColorStop(1, 'rgba(10, 8, 18, 0.88)');
-        hudCtx.fillStyle = bgGrad;
-        hudCtx.fill();
-        hudCtx.strokeStyle = 'rgba(245, 200, 112, 0.6)';
-        hudCtx.lineWidth = 1.4;
-        hudCtx.stroke();
-
-        // Top ornamental gold accent line
-        hudCtx.fillStyle = 'rgba(245, 200, 112, 0.88)';
-        hudCtx.fillRect(bannerX + bannerW * 0.22, bannerY, bannerW * 0.56, 2);
-
-        hudCtx.textAlign = 'center';
-        hudCtx.textBaseline = 'middle';
-        hudCtx.fillStyle = '#f8d47c';
-        hudCtx.font = `700 ${isReady ? 15.5 : 19}px "IBM Plex Sans", sans-serif`;
-        const heading =
-          isReady
-            ? `✦ ${boss.chapterZh} ✦`
-            : snap.phase === 'stage_clear'
-              ? `✦ 第 ${snap.bossIndex + 1} 幕突破 · ${boss.nameZh} 鎮壓！ ✦`
-              : snap.phase === 'victory'
-                ? '✦ 全三幕真相大白 · 畢典風暴平息 ✦'
-                : '結界崩潰 · 未能平息怒火';
-        hudCtx.fillText(heading, wCss * 0.5, bannerY + 24);
-
-        const storyLine = isReady
-          ? boss.storyPremise
-          : snap.phase === 'stage_clear'
-            ? boss.clearEpilogue
-            : snap.phase === 'victory'
-              ? boss.clearEpilogue
-              : '提示：結滿 3 印後雙手划開發射；重擊前 1.35 秒內握拳可完美格擋反彈並回魔！';
-
-        // Clean 2-line wrap for Chinese story text
-        hudCtx.font = '400 12px "IBM Plex Sans", sans-serif';
-        hudCtx.fillStyle = 'rgba(255, 244, 224, 0.9)';
-        const maxLineW = bannerW - 36;
-        const lines: string[] = [];
-        let cur = '';
-        for (const ch of storyLine) {
-          if (hudCtx.measureText(cur + ch).width > maxLineW && cur.length > 0) {
-            lines.push(cur);
-            cur = ch;
-          } else {
-            cur += ch;
-          }
-        }
-        if (cur) lines.push(cur);
-        const startY = bannerY + (lines.length > 1 ? 47 : 54);
-        lines.slice(0, 2).forEach((ln, idx) => {
-          hudCtx.fillText(ln, wCss * 0.5, startY + idx * 17);
-        });
-
-        hudCtx.font = '600 11.5px "IBM Plex Mono", "IBM Plex Sans", sans-serif';
-        hudCtx.fillStyle = 'rgba(245, 200, 112, 0.85)';
-        const foot =
-          isReady
-            ? '開啟鏡頭＆麥克風 → 結滿 3 印後雙手從中間划開發射'
-            : snap.phase === 'stage_clear'
-              ? `累計分數 ${snap.score.toLocaleString()} · 點擊左上「下一關」進入下一幕`
-              : `最終得分 ${snap.score.toLocaleString()} · 總傷害 ${snap.totalDamage.toLocaleString()} · 完美格擋 ${snap.perfectParries} 次`;
-        hudCtx.fillText(foot, wCss * 0.5, bannerY + bannerH - 16);
       }
 
       hudCtx.restore();
@@ -2054,6 +2287,9 @@ export function Arena3D({
 
     return () => {
       disposed = true;
+      localAvatar?.dispose();
+      teammateAvatars.forEach((av) => av.dispose());
+      teammateAvatars.clear();
       customBossRig?.mixer?.stopAllAction();
       spellSynth.stopAwardCelebration();
       cancelAnimationFrame(rafId);
@@ -2062,10 +2298,22 @@ export function Arena3D({
       envRT.dispose();
       pmrem.dispose();
       glowTex.dispose();
+      neutralGlowTex.dispose();
       runeTex.dispose();
-      dustGeo.dispose();
-      sparkGeo.dispose();
+      motes.geometry.dispose();
+      motes.material.dispose();
+      for (const entry of activeProjectiles.values()) entry.materials.forEach((m) => m.dispose());
+      Object.values(projGeos).forEach((g) => g.dispose());
+      beamCore.geometry.dispose();
+      beamOuter.geometry.dispose();
+      beamCoreMat.dispose();
+      beamOuterMat.dispose();
+      vfx.dispose();
+      composer.dispose();
       renderer.dispose();
+      // 立刻釋放 WebGL context：否則重建場景（加入房間、HMR）時 context 越積越多，
+      // 瀏覽器會強制收回最舊的 context —— 可能正是 MediaPipe 的，手部追蹤就會停擺
+      renderer.forceContextLoss();
       if (renderer.domElement.parentElement === container) {
         container.removeChild(renderer.domElement);
       }

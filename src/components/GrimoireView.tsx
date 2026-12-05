@@ -1,5 +1,6 @@
 import { BOSSES, SEALS, SEAL_ORDER, SPELL_RECIPES } from '../data/grimoire';
 import { ElementIcon, HandGestureIcon, ReleaseGestureIcon } from './GestureGuide';
+import { ELEMENT_HEX } from '../three/vfx';
 import type { SealId } from '../types/game';
 
 interface GrimoireViewProps {
@@ -11,7 +12,7 @@ function SealBadge({ sealId }: { sealId: SealId }) {
   return (
     <span
       className="seal-kanji"
-      style={{ background: s.color, width: 22, height: 22, fontSize: 12 }}
+      style={{ background: ELEMENT_HEX[sealId], width: 22, height: 22, fontSize: 12 }}
       title={`${s.nameZh} (${s.gestureZh})`}
     >
       {s.kanji}
@@ -37,12 +38,12 @@ export function GrimoireView({ onPracticeSeal }: GrimoireViewProps) {
             return (
               <article key={id} className="seal-guide-card">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span className="pill" style={{ background: s.softBg, color: s.color }}>
+                  <span className="pill" style={{ color: ELEMENT_HEX[id] }}>
                     {s.kanji} {s.nameZh}
                   </span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'center', padding: '10px 0' }}>
-                  <HandGestureIcon seal={id} size={74} color={s.color} />
+                  <HandGestureIcon seal={id} size={74} color={ELEMENT_HEX[id]} />
                 </div>
                 <div style={{ fontWeight: 600, textAlign: 'center', fontSize: 15 }}>{s.gestureZh}</div>
                 <div className="small muted" style={{ textAlign: 'center' }}>{s.role}</div>
@@ -125,12 +126,12 @@ export function GrimoireView({ onPracticeSeal }: GrimoireViewProps) {
             <article key={b.id} className="seal-guide-card" style={{ background: 'var(--well)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span className="small mono muted">{b.titleZh}</span>
-                <span className="pill" style={{ background: SEALS[b.weakness].softBg, color: SEALS[b.weakness].color }}>
+                <span className="pill" style={{ color: ELEMENT_HEX[b.weakness] }}>
                   弱點：{SEALS[b.weakness].gestureShort}
                 </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <HandGestureIcon seal={b.weakness} size={46} color={SEALS[b.weakness].color} />
+                <HandGestureIcon seal={b.weakness} size={46} color={ELEMENT_HEX[b.weakness]} />
                 <div>
                   <div style={{ fontWeight: 600, fontSize: 15 }}>{b.nameZh}</div>
                   <div className="small mono muted">HP {b.maxHp.toLocaleString()}</div>

@@ -1,5 +1,6 @@
 import type { SealId, SpellRecipe } from '../types/game';
 import { SEALS } from '../data/grimoire';
+import { utSfx } from './utSfx';
 
 class SpellSynthEngine {
   private ctx: AudioContext | null = null;
@@ -178,276 +179,69 @@ class SpellSynthEngine {
     }
   }
 
-  private createNoiseBuffer(ctx: AudioContext, durationSec: number): AudioBuffer {
-    const length = Math.max(1, Math.floor(ctx.sampleRate * durationSec));
-    const buf = ctx.createBuffer(1, length, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < length; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
-    return buf;
-  }
+  // ---------------------------------------------------------------------------
+  // 法術 / 戰鬥音效：全部改用 Undertale 取樣（見 utSfx）
+  // ---------------------------------------------------------------------------
 
-  /** Subtle rising harmonic pulse when starting a 1s Release Charge */
+  /** 雙手划開、開始蓄力 */
   playChargeStart(baseHz = 330) {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(baseHz, now);
-    osc.frequency.exponentialRampToValueAtTime(baseHz * 1.65, now + 0.42);
-    g.gain.setValueAtTime(0.001, now);
-    g.gain.exponentialRampToValueAtTime(0.11, now + 0.08);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-    osc.connect(g).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.48);
+    utSfx.play('pullback', { rate: Math.max(0.85, Math.min(1.2, baseHz / 360)), throttleMs: 200 });
   }
 
-  /** Crystalline pentatonic chime when locking a Hand Seal */
+  /** 結成一印：叮！第 1→3 印音高逐步上升，各元素再微調音高 */
   playSealChime(sealId: SealId, slotIndex: number) {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-
-    const now = ctx.currentTime;
-    const baseFreq = SEALS[sealId].pitchHz * (1 + slotIndex * 0.12);
-
-    const osc = ctx.createOscillator();
-    const osc2 = ctx.createOscillator();
-    const gain = ctx.createGain();
-
-    osc.type = 'triangle';
-    osc2.type = 'sine';
-    osc.frequency.setValueAtTime(baseFreq, now);
-    osc2.frequency.setValueAtTime(baseFreq * 2.0, now);
-
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.18, now + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
-
-    osc.connect(gain);
-    osc2.connect(gain);
-    gain.connect(ctx.destination);
-
-    osc.start(now);
-    osc2.start(now);
-    osc.stop(now + 0.3);
-    osc2.stop(now + 0.3);
+    const elementRate = Math.max(0.85, Math.min(1.25, SEALS[sealId].pitchHz / 360));
+    utSfx.play('bell', { rate: elementRate * (1 + slotIndex * 0.12), throttleMs: 40 });
   }
 
-  /** Rich multi-layered procedural spell cast SFX scaled by voice power */
+  /** 施放法術：依元素換音效（斬擊 / 奧義光束另由 useBattleSfx 疊加） */
   playSpellCast(recipe: SpellRecipe, voiceMult: number, isCrit: boolean) {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-
-    const now = ctx.currentTime;
-    const intensity = Math.min(1.5, Math.max(0.85, voiceMult * (isCrit ? 1.15 : 1)));
-    const master = ctx.createGain();
-    master.gain.setValueAtTime(0.24 * intensity, now);
-    master.connect(ctx.destination);
-
-    const elem = recipe.element;
-
-    if (recipe.kind === 'ultimate' || elem === 'arcane') {
-      // Deep sub-drop + rising harmonic chord + shimmer burst
-      const sub = ctx.createOscillator();
-      const subGain = ctx.createGain();
-      sub.type = 'sawtooth';
-      sub.frequency.setValueAtTime(160, now);
-      sub.frequency.exponentialRampToValueAtTime(42, now + 0.65);
-      subGain.gain.setValueAtTime(0.42, now);
-      subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(900, now);
-      lp.frequency.exponentialRampToValueAtTime(180, now + 0.65);
-      sub.connect(lp).connect(subGain).connect(master);
-      sub.start(now);
-      sub.stop(now + 0.74);
-
-      const chord = [293.66, 440, 587.33, 880];
-      chord.forEach((f, idx) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = 'triangle';
-        o.frequency.setValueAtTime(f, now + idx * 0.035);
-        o.frequency.exponentialRampToValueAtTime(f * 1.03, now + 0.65);
-        g.gain.setValueAtTime(0.001, now + idx * 0.035);
-        g.gain.exponentialRampToValueAtTime(0.18, now + idx * 0.035 + 0.05);
-        g.gain.exponentialRampToValueAtTime(0.001, now + 0.75);
-        o.connect(g).connect(master);
-        o.start(now + idx * 0.035);
-        o.stop(now + 0.78);
-      });
-    } else if (elem === 'fire') {
-      // Filtered noise whoosh + low punch
-      const noise = ctx.createBufferSource();
-      noise.buffer = this.createNoiseBuffer(ctx, 0.45);
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(320, now);
-      bp.frequency.exponentialRampToValueAtTime(1400, now + 0.14);
-      bp.frequency.exponentialRampToValueAtTime(220, now + 0.42);
-      bp.Q.value = 1.4;
-      const ng = ctx.createGain();
-      ng.gain.setValueAtTime(0.01, now);
-      ng.gain.exponentialRampToValueAtTime(0.7, now + 0.08);
-      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-      noise.connect(bp).connect(ng).connect(master);
-      noise.start(now);
-
-      const punch = ctx.createOscillator();
-      const pg = ctx.createGain();
-      punch.type = 'sine';
-      punch.frequency.setValueAtTime(140, now);
-      punch.frequency.exponentialRampToValueAtTime(48, now + 0.25);
-      pg.gain.setValueAtTime(0.45, now);
-      pg.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-      punch.connect(pg).connect(master);
-      punch.start(now);
-      punch.stop(now + 0.3);
-    } else if (elem === 'thunder') {
-      // FM electric zap + snap
-      const carrier = ctx.createOscillator();
-      const mod = ctx.createOscillator();
-      const modGain = ctx.createGain();
-      const g = ctx.createGain();
-      carrier.type = 'sawtooth';
-      carrier.frequency.setValueAtTime(980, now);
-      carrier.frequency.exponentialRampToValueAtTime(160, now + 0.26);
-      mod.frequency.setValueAtTime(85, now);
-      modGain.gain.setValueAtTime(420, now);
-      g.gain.setValueAtTime(0.42, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-      mod.connect(modGain).connect(carrier.frequency);
-      carrier.connect(g).connect(master);
-      carrier.start(now);
-      mod.start(now);
-      carrier.stop(now + 0.3);
-      mod.stop(now + 0.3);
-    } else if (elem === 'water') {
-      // Shimmering liquid arpeggio
-      [392, 523.25, 659.25, 783.99].forEach((f, idx) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = 'sine';
-        const t = now + idx * 0.04;
-        o.frequency.setValueAtTime(f, t);
-        o.frequency.exponentialRampToValueAtTime(f * 1.15, t + 0.16);
-        g.gain.setValueAtTime(0.001, t);
-        g.gain.exponentialRampToValueAtTime(0.24, t + 0.02);
-        g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
-        o.connect(g).connect(master);
-        o.start(t);
-        o.stop(t + 0.28);
-      });
-    } else {
-      // Heavy stone / shield resonance
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.type = 'triangle';
-      o.frequency.setValueAtTime(120, now);
-      o.frequency.exponentialRampToValueAtTime(42, now + 0.32);
-      g.gain.setValueAtTime(0.55, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-      o.connect(g).connect(master);
-      o.start(now);
-      o.stop(now + 0.38);
+    // 三印同元素的「極意」：同一元素音效，但更響、音高更低更厚
+    const grand = recipe.kind === 'ultimate';
+    const loud = Math.min(1.3, Math.max(0.8, voiceMult * (isCrit ? 1.1 : 1) * (grand ? 1.15 : 1)));
+    const rate = (isCrit ? 1.08 : 1) * (grand ? 0.88 : 1);
+    if (recipe.element === 'arcane') {
+      // 禁術・天元破
+      utSfx.play('spellcast', { volume: 0.6 * loud });
+      return;
+    }
+    switch (recipe.element) {
+      case 'fire':
+        utSfx.play('bullet', { volume: 0.5 * loud, rate });
+        break;
+      case 'water':
+        utSfx.play('splash', { volume: Math.min(1, 0.9 * loud), rate });
+        break;
+      case 'thunder':
+        utSfx.play('shock', { volume: 0.5 * loud, rate });
+        break;
+      default:
+        utSfx.play('spearrise', { volume: 0.45 * loud, rate: rate * 0.9 });
     }
   }
 
-  /** Metallic ringing chime for Perfect Parry / Seal Break */
-  playParry() {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    [880, 1318.5, 1760].forEach((f, idx) => {
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.type = 'triangle';
-      const t = now + idx * 0.025;
-      o.frequency.setValueAtTime(f, t);
-      g.gain.setValueAtTime(0.001, t);
-      g.gain.exponentialRampToValueAtTime(0.2, t + 0.01);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.38);
-      o.connect(g).connect(ctx.destination);
-      o.start(t);
-      o.stop(t + 0.4);
-    });
+  /** 擊破首領的破印法珠 */
+  playSealBreak() {
+    utSfx.play('breakA', { throttleMs: 60 });
   }
 
-  /** Spatial warp whoosh + high crystalline snap when Boss teleports/blinks */
+  /** 完美格擋：音效由 useBattleSfx 的 block 在命中瞬間播放，這裡不重複 */
+  playParry() {}
+
+  /** 首領瞬移 */
   playBossBlink() {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(220, now);
-    osc.frequency.exponentialRampToValueAtTime(1180, now + 0.14);
-    osc.frequency.exponentialRampToValueAtTime(340, now + 0.3);
-    g.gain.setValueAtTime(0.001, now);
-    g.gain.exponentialRampToValueAtTime(0.22, now + 0.04);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
-    osc.connect(g).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.34);
-
-    const noise = ctx.createBufferSource();
-    noise.buffer = this.createNoiseBuffer(ctx, 0.24);
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.setValueAtTime(1800, now);
-    bp.frequency.exponentialRampToValueAtTime(420, now + 0.22);
-    bp.Q.value = 2.0;
-    const ng = ctx.createGain();
-    ng.gain.setValueAtTime(0.18, now);
-    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.23);
-    noise.connect(bp).connect(ng).connect(ctx.destination);
-    noise.start(now);
+    utSfx.play('vanish', { rate: 1.35, throttleMs: 300 });
   }
 
-  /** Deep boss impact sound */
+  /** 首領攻擊命中：重擊時畫面震動聲，一般攻擊短促打擊聲 */
   playBossAttack(heavy: boolean) {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = 'sawtooth';
-    o.frequency.setValueAtTime(heavy ? 115 : 155, now);
-    o.frequency.exponentialRampToValueAtTime(34, now + (heavy ? 0.45 : 0.25));
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(420, now);
-    g.gain.setValueAtTime(heavy ? 0.34 : 0.22, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + (heavy ? 0.48 : 0.28));
-    o.connect(lp).connect(g).connect(ctx.destination);
-    o.start(now);
-    o.stop(now + 0.5);
+    if (heavy) utSfx.play('screenshake');
+    else utSfx.play('hit');
   }
 
+  /** 校準完成等小型成功提示（擊敗首領的音效由 useBattleSfx 播放） */
   playVictory() {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    [523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => {
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.type = 'triangle';
-      const t = now + idx * 0.09;
-      o.frequency.setValueAtTime(f, t);
-      g.gain.setValueAtTime(0.001, t);
-      g.gain.exponentialRampToValueAtTime(0.2, t + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.48);
-      o.connect(g).connect(ctx.destination);
-      o.start(t);
-      o.stop(t + 0.5);
-    });
+    utSfx.play('levelup', { volume: 0.6 });
   }
 }
 

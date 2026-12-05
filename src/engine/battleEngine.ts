@@ -32,6 +32,9 @@ export interface ArenaVisualState {
   bossAttackHeavy: boolean;
   bossAttackName: string;
   bossAttackTriggerId: number;
+  /** 首領閃避事件（Arena3D 依此播放側閃動畫） */
+  bossDodgeTriggerId: number;
+  bossDodgeDir: number;
   projectiles: SpellProjectile[];
   particles: ArenaParticle[];
   floats: FloatingNumber[];
@@ -60,6 +63,7 @@ export class BattleEngine {
   private nextId = 1;
   private intentCounter = 0;
   private guardStartedAt = -10;
+  private dodgeCooldownUntil = 0;
   private onChange: (snap: BattleSnapshot) => void;
   private listeners = new Set<(snap: BattleSnapshot) => void>();
   private lastEmitMs = 0;
@@ -86,6 +90,8 @@ export class BattleEngine {
       bossAttackHeavy: false,
       bossAttackName: '',
       bossAttackTriggerId: 0,
+      bossDodgeTriggerId: 0,
+      bossDodgeDir: 1,
       projectiles: [],
       particles: [],
       floats: [],
@@ -119,6 +125,8 @@ export class BattleEngine {
       bossStaggerSec: 0,
       bossEnraged: false,
       bossIntroTriggerId: this.visual.bossIntroTriggerId,
+      bossOpeningSec: 0,
+      bossDodges: 0,
       hpScale,
       intent: this.rollNextIntent(bossIndex, 0),
       playerHp: 200,
@@ -531,7 +539,7 @@ export class BattleEngine {
     ) {
       const def = SEALS[seal];
       this.state.intent.brokenIndices.push(nextOrbIdx);
-      spellSynth.playParry();
+      spellSynth.playSealBreak();
       this.spawnBurst(0.72, 0.25, def.color, 16, 0.22);
       this.spawnFloat(
         0.72,
@@ -675,6 +683,30 @@ export class BattleEngine {
     return true;
   }
 
+  /**
+   * 首領閃避判定（有明確的反制窗口，不會讓玩家覺得是純運氣）：
+   * - 禁術・天元破、純護盾法術不會被閃避
+   * - 破防中、完美格擋後的「破綻」、破印儀式、出招動畫中、出招前 1 秒的蓄力期都無法閃避
+   * - 閃避後 2.8 秒冷卻，不會連續閃
+   * - 雷系法術速度快，閃避率減半；首領有護盾時傾向硬吃
+   */
+  private rollBossDodge(recipe: SpellRecipe, isUltimateTrigger: boolean): boolean {
+    if (isUltimateTrigger || recipe.kind === 'ultimate' || recipe.basePower <= 0) return false;
+    if (this.state.phase !== 'fighting') return false;
+    if (this.visual.bossIntroSec > 0 || this.visual.bossAttackAnimSec > 0) return false;
+    if (this.state.bossStaggerSec > 0 || this.state.bossOpeningSec > 0) return false;
+    const intent = this.state.intent;
+    if (intent.kind === 'seal_break') return false;
+    if ((intent.kind === 'attack' || intent.kind === 'heavy') && intent.remainingSec <= 1.0) return false;
+    if (this.visual.time < this.dodgeCooldownUntil) return false;
+
+    let chance = [0.16, 0.22, 0.28][this.state.bossIndex] ?? 0.22;
+    if (this.state.bossEnraged) chance += 0.1;
+    if (recipe.element === 'thunder') chance *= 0.5;
+    if (this.state.bossShield > 0) chance *= 0.6;
+    return Math.random() < chance;
+  }
+
   private executeRecipe(
     recipe: SpellRecipe,
     rawVoiceMult: number,
@@ -690,7 +722,9 @@ export class BattleEngine {
     const isLowPitch = pitchZone === 'low';
 
     const aimQuality = isUltimateTrigger || recipe.kind === 'shield' ? 'body' : aim?.quality || 'body';
-    const isMiss = recipe.basePower > 0 && aimQuality === 'miss';
+    const aimMiss = recipe.basePower > 0 && aimQuality === 'miss';
+    const isDodged = !aimMiss && this.rollBossDodge(recipe, isUltimateTrigger);
+    const isMiss = aimMiss || isDodged;
     const isCoreLock = recipe.basePower > 0 && aimQuality === 'core';
 
     const critChance = 0.14 + (isHighPitch ? 0.32 : 0) + (isOverdrive ? 0.15 : 0);
@@ -761,12 +795,23 @@ export class BattleEngine {
         progress: 0,
         powerScale: voiceMult,
         isCrit: false,
+        missed: isDodged,
         targetX: aim?.worldX,
         targetY: aim?.worldY,
         targetZ: aim?.worldZ,
       });
-      this.spawnFloat(0.58, 0.36, 'MISS!', '#94a3b8', 1.15, '準星偏離首領');
-      this.addLog('SPELL', `${recipe.nameZh} 偏離目標！請將準星對準首領。`, 'neutral');
+      if (isDodged) {
+        this.state.bossDodges += 1;
+        this.state.combo = 0;
+        this.dodgeCooldownUntil = this.visual.time + 2.8;
+        this.visual.bossDodgeTriggerId += 1;
+        this.visual.bossDodgeDir = Math.random() < 0.5 ? -1 : 1;
+        this.spawnFloat(0.74, 0.36, 'MISS', '#c0c0c0', 1.3, '首領閃開了！');
+        this.addLog('BOSS', `${boss.nameZh} 閃開了 ${recipe.nameZh}！格擋反彈或打破護盾可製造破綻。`, 'negative');
+      } else {
+        this.spawnFloat(0.58, 0.36, 'MISS!', '#94a3b8', 1.15, '準星偏離首領');
+        this.addLog('SPELL', `${recipe.nameZh} 偏離目標！請將準星對準首領。`, 'neutral');
+      }
     } else if (finalDmg > 0) {
       if (!this.remoteControlled) {
         this.applyDamageToBoss(finalDmg, armorBreakBonus, recipe.nameZh);
@@ -956,6 +1001,7 @@ export class BattleEngine {
       this.state.ultGauge = Math.min(100, this.state.ultGauge + 22);
       this.visual.parryFlash = 1.0;
       this.visual.shake = 0.5;
+      this.state.bossOpeningSec = 3.0;
       spellSynth.playParry();
       this.spawnFloat(0.26, 0.34, 'PERFECT PARRY!', '#3fc07a', 1.3, `反彈 ${reflectDmg} 傷害 · +24 MP`);
       this.spawnFloat(0.74, 0.42, `-${reflectDmg}`, '#3fc07a', 1.2);
@@ -1026,7 +1072,7 @@ export class BattleEngine {
     this.visual.bossIntroSec = 0;
     this.visual.bossAttackAnimSec = 0;
     spellSynth.stopAwardCelebration();
-    spellSynth.playVictory();
+    // 過關 / 全破音效由 useBattleSfx 依階段變化播放
 
     if (this.state.bossIndex < BOSSES.length - 1) {
       this.state.phase = 'stage_clear';
@@ -1121,6 +1167,7 @@ export class BattleEngine {
     if (this.state.phase !== 'fighting') return;
 
     this.state.elapsedSec += dt;
+    this.state.bossOpeningSec = Math.max(0, this.state.bossOpeningSec - dt);
     const manaRegen = this.state.guarding ? 4.2 : 7.6;
     this.state.playerMana = Math.min(this.state.playerMaxMana, this.state.playerMana + manaRegen * dt);
 
