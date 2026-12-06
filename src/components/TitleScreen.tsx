@@ -3,6 +3,7 @@ import { utSfx } from '../audio/utSfx';
 import { CHARACTERS, getCharacter, type CharacterId } from '../data/characters';
 import { HeartIcon } from '../ui/pixelArt';
 import { CharacterPreview } from './CharacterPreview';
+import { TitleStageBackdrop } from './TitleStageBackdrop';
 
 export interface UtListItem {
   key: string;
@@ -143,6 +144,7 @@ export function TitleScreen({
 
   return (
     <div className="title-screen">
+      <TitleStageBackdrop />
       <div className="title-left">
         <div className="title-logo">
           <HeartIcon size={22} />

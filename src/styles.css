@@ -2268,6 +2268,28 @@ input[type="range"] {
   align-items: center;
   gap: 4vw;
   padding: 6vh 6vw;
+  overflow: hidden;
+}
+
+.title-stage-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.92;
+}
+
+.title-stage-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+.title-left,
+.title-right {
+  position: relative;
+  z-index: 1;
 }
 
 .title-left {
@@ -2345,7 +2367,7 @@ input[type="range"] {
 .char-preview {
   position: relative;
   overflow: hidden;
-  background: #000;
+  background: transparent;
 }
 
 .char-preview-canvas {
